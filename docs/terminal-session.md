@@ -25,9 +25,10 @@ Call order for the pager:
    or any non-TTY condition.
 3. Build a [`TerminalConfig`] (defaults are the feasibility values) and call
    `TerminalOwner::open()` or `open_with_config(config)`.
-4. Render a viewport-sized PNG, then call `present(&png)` and `paint_status(text)`
-   after every state change. The report picker instead calls
-   `paint_screen(&lines)` for its plain-text list.
+4. Render a viewport-sized surface (`paint_surface()`: straight RGB or RGBA),
+   then call `present_surface(surface)` and `paint_status(text)` after every
+   state change. `present(&png)` remains the PNG-only path. The report picker
+   instead calls `paint_screen(&lines)` for its plain-text list.
 5. On resize, call `refresh_size()`; it returns `Some(Geometry)` only when the
    grid changed. If the font size changed, call `reprobe_cell()` and then
    `resize_with_cell(cols, rows, cell)`.
@@ -65,7 +66,9 @@ same-terminal check. This is what makes
 | `take_repaint_request()` | True once after a tmux pane becomes visible again; the pager redraws its latest frame. |
 | `reprobe_cell()` | Repeat only the bounded `CSI 16t` query, retaining keys typed meanwhile. In tmux the measured client cell is retained instead. |
 | `poll_input(timeout)` | Returns keyboard and SGR mouse bytes unchanged, consumes late/foreign protocol replies, and reports `0x03` as `interrupt`. A lone Escape is returned as a key after an idle poll. |
-| `present(png)` | First frame, changed raster/placement, and recovery use a full `a=T` transmit-and-place. Same-identity frames on a verified frame-editing renderer overwrite base frame 1 with `a=f,r=1,X=1`. tmux placeholder cells are written on the first frame and whenever the grid size changes. Size limits are checked before any write. |
+| `present(png)` | First frame, changed raster/placement, and recovery use a full `a=T` transmit-and-place. Same-identity frames on a verified frame-editing renderer overwrite base frame 1 with `a=f,r=1,X=1`. tmux placeholder cells are written on the first frame and whenever the grid size changes. Size limits are checked before any write. Calling it while opt-in two-frame state is live forces a clean full bootstrap. |
+| `present_two_frame(png)` | Opt-in full frame that also materializes the hidden slot (`a=f,c=1`) under the same image. After a reset, identity change, resize, or failure it first does a clean `a=T` bootstrap so frame numbering is known. Later same-identity calls edit only the visible frame. Unsupported terminals and tmux use `present`. |
+| `present_scroll(ScrollPatch)` | Bounded two-frame step for direct verified Ghostty only: `a=c` visible→hidden, zlib RGB/RGBA `a=f` strip patch, then silent `a=a,c=hidden` selection after the patch reply. Returns `Presented` or `NeedsFullFrame` (no output written). Invalid geometry, identity change, missing frames, negative/absent replies, and write failures clear both slots and force the next full bootstrap. |
 | `paint_status(text)` | Clears and writes the last row with the cursor preserved; strips escape sequences, C0/C1/DEL, and truncates to the grid width. |
 | `paint_screen(lines)` | Clears and writes a full-screen plain-text frame, one sanitized line per row, with the cursor preserved. Used by the report picker. |
 | `clear_image()` | Deletes the owned image (raw or tmux passthrough), forgets the placement identity and tmux placeholder grid, and forces the next `present` to be a full transmit. Keeps the alternate screen and raw mode open for the picker. |
@@ -185,6 +188,7 @@ never 0 or the probe id, and cleanup deletes only that id.
 | placeholder rows/cols | 297 (diacritic table) |
 | placeholder grid output | 1 MiB |
 | raster / PNG / base64 | existing 8,388,608 px / 4 MiB / 4 MiB owner limits |
+| raw surface plane | 3 or 4 bytes per raster pixel, bounded by the raster cap |
 
 ### Visibility and cleanup
 
@@ -233,6 +237,34 @@ Direct path (the pane is the outer terminal):
 - `present` validates the PNG signature and both byte bounds before writing, so
   an oversized frame cannot leave a partial transmission.
 
+### Surface transport selection
+
+`present_surface` sends exact straight pixels rather than a re-encoded PNG:
+
+| Surface | Kitty control |
+|---|---|
+| fully opaque | `f=24,s=<w>,v=<h>,o=z` (RGB8, zlib level 1) |
+| any transparency | `f=32,s=<w>,v=<h>,o=z` (straight RGBA8, zlib level 1) |
+
+The wire format is selected once per session. `TerminalConfig.surface_transport`
+can force it; otherwise zlib is used only on a direct terminal whose graphics
+probe succeeded and whose identity is verified Kitty or Ghostty with the
+frame-editing gate (Ghostty 1.4+). tmux, unknown terminals, and every error keep
+PNG. When the environment already proves Ghostty 1.4+ (`TERM_PROGRAM=ghostty`
+and a parsed version), that verified path skips the handshake. Every other zlib
+selection sends its first full frame with `q=0` and must receive an owner `OK`
+inside the probe budget; a negative, missing, or malformed reply disables zlib
+for the session, aborts the image (`a=d,d=I`), and repaints the same surface as
+PNG. A compressed payload above `max_encoded_bytes`, an encode failure, or a
+PNG fallback above `max_png_bytes` fails or falls back without unbounded
+buffering. `Surface` validation rejects empty, `u16`-overflowing, over-raster,
+or wrong-length planes before any write.
+
+After the handshake, steady same-identity frames use the same `a=f,r=1,X=1`
+in-place edit path with the zlib format fields, so only the first frame changes
+pixels synchronously. Frame statistics report `transport` as `png`,
+`zlib-rgb`, or `zlib-rgba`.
+
 ## Cleanup matrix
 
 | Exit path | Mechanism |
@@ -265,6 +297,12 @@ Deterministic pseudo-terminal coverage:
 - steady frame edits (`a=f`) preserve placement and reconstruct the PNG, while
   changed raster/geometry and unsupported terminals bootstrap;
 - two frames reusing one image id and no delete between frames;
+- opt-in two-frame updates: slot alternation (`1→2→1`), compose/patch/select
+  ordering, zlib RGB/RGBA strip reconstruction and exact rectangles, no new
+  `a=T`/placement on eligible steady updates, retained keys, bounded
+  compose/patch replies, and full recovery after invalid geometry, missing
+  frames, protocol rejection, resize, unsupported terminals, and interrupt
+  cleanup;
 - Ghostty program/version and XTVERSION capability gating for frame editing,
   including accepted, split, late, prefix-completed-after-startup, pre-1.4,
   foreign, missing-reply, and conflicting-program cases;

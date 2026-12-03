@@ -1,0 +1,12 @@
+[package]
+name = "ghostty-frames"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ghostty-frames"
+path = "src/main.rs"
+
+[profile.release]
+strip = true

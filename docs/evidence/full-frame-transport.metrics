@@ -1,0 +1,120 @@
+full-frame transport paired benchmark
+source_revision=57ac5d6f7048c4641f1b6a4641cd2fde0bf88f3a
+fixtures=$CODE/glisk/examples/decision-report.html $CODE/glisk/dist/long-report.html
+workload=encode_runs=12,write_runs=12,terminal_runs=20,warmup=1
+mode=headless
+case.decision-1x-zlib-rgb.format=zlib-rgb
+case.decision-1x-zlib-rgb.width=1280
+case.decision-1x-zlib-rgb.height=784
+case.decision-1x-zlib-rgb.payload_bytes=158565
+case.decision-1x-zlib-rgb.framed_bytes=211955
+case.decision-1x-zlib-rgb.encode_ms=1.945
+case.decision-1x-zlib-rgb.write_ms=n=12 p50=1.192 p95=1.307 min=0.915 max=1.378
+case.decision-1x-png.format=png
+case.decision-1x-png.width=1280
+case.decision-1x-png.height=784
+case.decision-1x-png.payload_bytes=163427
+case.decision-1x-png.framed_bytes=218441
+case.decision-1x-png.encode_ms=16.818
+case.decision-1x-png.write_ms=n=12 p50=1.262 p95=1.314 min=1.164 max=1.414
+case.decision-2x-zlib-rgb.format=zlib-rgb
+case.decision-2x-zlib-rgb.width=2560
+case.decision-2x-zlib-rgb.height=1568
+case.decision-2x-zlib-rgb.payload_bytes=431278
+case.decision-2x-zlib-rgb.framed_bytes=576395
+case.decision-2x-zlib-rgb.encode_ms=5.618
+case.decision-2x-zlib-rgb.write_ms=n=12 p50=3.212 p95=3.336 min=3.116 max=3.584
+case.decision-2x-png.format=png
+case.decision-2x-png.width=2560
+case.decision-2x-png.height=1568
+case.decision-2x-png.payload_bytes=403641
+case.decision-2x-png.framed_bytes=539445
+case.decision-2x-png.encode_ms=43.274
+case.decision-2x-png.write_ms=n=12 p50=4.045 p95=16.341 min=2.889 max=19.709
+case.long-1x-zlib-rgb.format=zlib-rgb
+case.long-1x-zlib-rgb.width=1280
+case.long-1x-zlib-rgb.height=784
+case.long-1x-zlib-rgb.payload_bytes=129936
+case.long-1x-zlib-rgb.framed_bytes=173702
+case.long-1x-zlib-rgb.encode_ms=2.532
+case.long-1x-zlib-rgb.write_ms=n=12 p50=2.470 p95=2.651 min=1.720 max=5.537
+case.long-1x-png.format=png
+case.long-1x-png.width=1280
+case.long-1x-png.height=784
+case.long-1x-png.payload_bytes=132290
+case.long-1x-png.framed_bytes=176835
+case.long-1x-png.encode_ms=33.219
+case.long-1x-png.write_ms=n=12 p50=1.032 p95=1.201 min=0.753 max=1.237
+case.long-2x-zlib-rgb.format=zlib-rgb
+case.long-2x-zlib-rgb.width=2560
+case.long-2x-zlib-rgb.height=1568
+case.long-2x-zlib-rgb.payload_bytes=362883
+case.long-2x-zlib-rgb.framed_bytes=484992
+case.long-2x-zlib-rgb.encode_ms=4.801
+case.long-2x-zlib-rgb.write_ms=n=12 p50=2.996 p95=5.535 min=2.203 max=5.598
+case.long-2x-png.format=png
+case.long-2x-png.width=2560
+case.long-2x-png.height=1568
+case.long-2x-png.payload_bytes=331851
+case.long-2x-png.framed_bytes=443509
+case.long-2x-png.encode_ms=39.385
+case.long-2x-png.write_ms=n=12 p50=2.677 p95=3.741 min=1.826 max=4.548
+terminal=ghostty
+case.decision-1x-zlib-rgb.format=zlib-rgb
+case.decision-1x-zlib-rgb.width=1280
+case.decision-1x-zlib-rgb.height=784
+case.decision-1x-zlib-rgb.payload_bytes=158565
+case.decision-1x-zlib-rgb.framed_bytes=211955
+case.decision-1x-zlib-rgb.write_ms=n=20 p50=4.838 p95=12.615 min=2.001 max=32.749
+case.decision-1x-zlib-rgb.reply_ms=n=20 p50=0.949 p95=1.061 min=0.878 max=1.120
+case.decision-1x-png.format=png
+case.decision-1x-png.width=1280
+case.decision-1x-png.height=784
+case.decision-1x-png.payload_bytes=163427
+case.decision-1x-png.framed_bytes=218441
+case.decision-1x-png.write_ms=n=20 p50=3.247 p95=7.593 min=1.329 max=9.186
+case.decision-1x-png.reply_ms=n=20 p50=2.395 p95=3.288 min=2.271 max=4.318
+case.decision-2x-zlib-rgb.format=zlib-rgb
+case.decision-2x-zlib-rgb.width=2560
+case.decision-2x-zlib-rgb.height=1568
+case.decision-2x-zlib-rgb.payload_bytes=431278
+case.decision-2x-zlib-rgb.framed_bytes=576395
+case.decision-2x-zlib-rgb.write_ms=n=20 p50=5.447 p95=14.398 min=4.531 max=15.868
+case.decision-2x-zlib-rgb.reply_ms=n=20 p50=2.585 p95=2.744 min=2.468 max=3.301
+case.decision-2x-png.format=png
+case.decision-2x-png.width=2560
+case.decision-2x-png.height=1568
+case.decision-2x-png.payload_bytes=403641
+case.decision-2x-png.framed_bytes=539445
+case.decision-2x-png.write_ms=n=20 p50=5.368 p95=10.439 min=4.784 max=10.742
+case.decision-2x-png.reply_ms=n=20 p50=8.935 p95=9.234 min=8.728 max=9.612
+case.long-1x-zlib-rgb.format=zlib-rgb
+case.long-1x-zlib-rgb.width=1280
+case.long-1x-zlib-rgb.height=784
+case.long-1x-zlib-rgb.payload_bytes=129936
+case.long-1x-zlib-rgb.framed_bytes=173702
+case.long-1x-zlib-rgb.write_ms=n=20 p50=2.545 p95=3.922 min=2.159 max=4.962
+case.long-1x-zlib-rgb.reply_ms=n=20 p50=0.731 p95=0.868 min=0.635 max=0.890
+case.long-1x-png.format=png
+case.long-1x-png.width=1280
+case.long-1x-png.height=784
+case.long-1x-png.payload_bytes=132290
+case.long-1x-png.framed_bytes=176835
+case.long-1x-png.write_ms=n=20 p50=3.591 p95=7.278 min=2.194 max=9.741
+case.long-1x-png.reply_ms=n=20 p50=1.974 p95=2.469 min=1.706 max=2.485
+case.long-2x-zlib-rgb.format=zlib-rgb
+case.long-2x-zlib-rgb.width=2560
+case.long-2x-zlib-rgb.height=1568
+case.long-2x-zlib-rgb.payload_bytes=362883
+case.long-2x-zlib-rgb.framed_bytes=484992
+case.long-2x-zlib-rgb.write_ms=n=20 p50=5.262 p95=11.252 min=1.925 max=11.689
+case.long-2x-zlib-rgb.reply_ms=n=20 p50=2.227 p95=2.408 min=2.025 max=2.423
+case.long-2x-png.format=png
+case.long-2x-png.width=2560
+case.long-2x-png.height=1568
+case.long-2x-png.payload_bytes=331851
+case.long-2x-png.framed_bytes=443509
+case.long-2x-png.write_ms=n=20 p50=4.457 p95=10.149 min=3.038 max=12.282
+case.long-2x-png.reply_ms=n=20 p50=7.551 p95=8.085 min=7.339 max=8.384
+cleanup=a=d,d=I,i=1196181843,q=2
+timer_limits=encode+base64 excludes-rasterization;write=pty-handoff;reply=real-ghostty-read

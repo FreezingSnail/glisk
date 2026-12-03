@@ -1,0 +1,23 @@
+[package]
+name = "canonical-origin-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "canonical-origin-spike"
+path = "src/main.rs"
+
+[dependencies]
+# Local prototype: upstream vello_cpu 0.3.0 with a signed scene offset so a
+# document-space scene can be cropped to a viewport-sized target while paint is
+# still sampled at scene coordinates. See vendor/vello_cpu/PATCH.md.
+vello_cpu = { path = "vendor/vello_cpu", default-features = false, features = [
+  "std",
+  "png",
+  "text",
+  "u8_pipeline",
+] }
+
+[profile.release]
+strip = true

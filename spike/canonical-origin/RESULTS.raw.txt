@@ -1,0 +1,105 @@
+# Canonical-origin sampling spike results
+
+viewport 192x160 physical px, document 340 CSS px, scroll positions [0, 13, 37, 61, 97] physical px
+
+## scale 1x (document 340 physical px, 85 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | required |
+|---|---:|---:|---:|:---:|
+| fractional-gradient | 3 px | 0 px | 1 px, max delta 1 | yes |
+| glyphs | 0 px | 0 px | 0 px, max delta 0 | yes |
+| raster-image | 0 px | 0 px | 0 px, max delta 0 | yes |
+| blur | 0 px | 0 px | 0 px, max delta 0 | yes |
+| box-shadow | 0 px | 0 px | 0 px, max delta 0 | yes |
+| filter-layer | 65746 px | 0 px | 17713 px, max delta 104 | yes |
+| clipping | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-doc | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-solid | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-viewport | 214272 px | 214272 px | 0 px, max delta 0 | no (exclusion) |
+
+## scale 1.5x (document 512 physical px, 128 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | required |
+|---|---:|---:|---:|:---:|
+| fractional-gradient | 0 px | 0 px | 0 px, max delta 0 | yes |
+| glyphs | 0 px | 0 px | 0 px, max delta 0 | yes |
+| raster-image | 0 px | 0 px | 0 px, max delta 0 | yes |
+| blur | 0 px | 0 px | 0 px, max delta 0 | yes |
+| box-shadow | 0 px | 0 px | 0 px, max delta 0 | yes |
+| filter-layer | 78636 px | 0 px | 18610 px, max delta 105 | yes |
+| clipping | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-doc | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-solid | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-viewport | 214272 px | 214272 px | 0 px, max delta 0 | no (exclusion) |
+
+## scale 2x (document 680 physical px, 170 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | required |
+|---|---:|---:|---:|:---:|
+| fractional-gradient | 0 px | 0 px | 0 px, max delta 0 | yes |
+| glyphs | 0 px | 0 px | 0 px, max delta 0 | yes |
+| raster-image | 0 px | 0 px | 0 px, max delta 0 | yes |
+| blur | 0 px | 0 px | 0 px, max delta 0 | yes |
+| box-shadow | 0 px | 0 px | 0 px, max delta 0 | yes |
+| filter-layer | 73661 px | 0 px | 17615 px, max delta 107 | yes |
+| clipping | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-doc | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-solid | 0 px | 0 px | 0 px, max delta 0 | yes |
+| root-background-viewport | 214272 px | 214272 px | 0 px, max delta 0 | no (exclusion) |
+
+## canonical strip parity (fractional gradient)
+
+| scale | shift | rows | differing px | max delta |
+|---|---:|---:|---:|---:|
+| 1x | 13 | 2496 | 0 | 0 |
+| 1x | 37 | 7104 | 0 | 0 |
+| 1x | 48 | 9216 | 0 | 0 |
+| 1.5x | 13 | 2496 | 0 | 0 |
+| 1.5x | 37 | 7104 | 0 | 0 |
+| 1.5x | 48 | 9216 | 0 | 0 |
+| 2x | 13 | 2496 | 0 | 0 |
+| 2x | 37 | 7104 | 0 | 0 |
+| 2x | 48 | 9216 | 0 | 0 |
+
+## cost and bounds
+
+| scale | mode | full frame median | target | intermediate | scene row state | rows |
+|---|---|---:|---:|---:|---:|---:|
+| 1x | legacy | 0.026 ms | 122880 B | 0 B | 8160 B | 85 |
+| 1x | canonical | 0.023 ms | 122880 B | 2304 B | 8160 B | 85 |
+| 1.5x | legacy | 0.030 ms | 122880 B | 0 B | 12288 B | 128 |
+| 1.5x | canonical | 0.028 ms | 122880 B | 2304 B | 12288 B | 128 |
+| 2x | legacy | 0.028 ms | 122880 B | 0 B | 16320 B | 170 |
+| 2x | canonical | 0.029 ms | 122880 B | 2304 B | 16320 B | 170 |
+
+| scale | strip shift | target | strip median | full frame median | strip/full |
+|---|---:|---:|---:|---:|---:|
+| 1x | 37 | 28416 B | 0.011 ms | 0.023 ms | 0.48 |
+| 1.5x | 37 | 28416 B | 0.006 ms | 0.028 ms | 0.21 |
+| 2x | 37 | 28416 B | 0.012 ms | 0.023 ms | 0.52 |
+
+## scene-height limits
+
+- 1x: RenderContext scene height is u16, so the document-space scene is capped at 65535 physical px = 65535 CSS px.
+- 1.5x: RenderContext scene height is u16, so the document-space scene is capped at 65535 physical px = 43690 CSS px.
+- 2x: RenderContext scene height is u16, so the document-space scene is capped at 65535 physical px = 32768 CSS px.
+- Per-frame bucketer state is one row per 4 physical scene rows: 122880 B of target plus O(doc_height/4) row state (measured below).
+
+## tall-document cost (2x, fractional gradient, scroll 0)
+
+| CSS height | physical rows | vello rows | scene row state | median render | target |
+|---|---:|---:|---:|---:|---:|
+| 340 | 680 | 170 | 16320 B | 0.023 ms | 122880 B |
+| 2000 | 4000 | 1000 | 96000 B | 0.027 ms | 122880 B |
+| 8000 | 16000 | 4000 | 384000 B | 0.036 ms | 122880 B |
+| 30000 | 60000 | 15000 | 1440000 B | 0.080 ms | 122880 B |
+
+## root-background accounting
+
+- Solid viewport-attached root background is row-invariant and can be reused (uniform paint).
+- Document-anchored (scrolling) root background satisfies same-document-row parity.
+- Non-solid viewport-attached root background is target-row content: the same document row has a different color at each scroll position, so it cannot be reconstructed from retained pixels. It must either force a full-frame fallback or be detected and composited as a separate per-frame background layer.
+
+## verdict
+
+PASS: exact same-document-row parity for every required class at 1x/1.5x/2x.

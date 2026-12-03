@@ -30,6 +30,7 @@ terminal.paint_status(text)?;
 |---|---|
 | `Viewport::new(document, w, h, scale)` | Attaches the live document and applies valid geometry. Invalid or tiny geometry stores the problem; paints skip until `resize` succeeds. Never rebuilds the DOM. |
 | `paint()` | Resolves layout, clamps scroll, rasterizes the visible rectangle, encodes one PNG, and enforces both budgets. Returns `Frame` or `Skipped`. |
+| `paint_scroll_strip(previous)` | Returns a bounded newly exposed strip with `dest_y`/`delta_y`, or a typed `StripFallback`. The caller copies retained rows and pastes the strip; on fallback it paints a full frame. |
 | `resize(w, h, scale)` / `resize_with_anchor` | Validates geometry before touching layout, anchors to the captured block, clamps the new scroll. Invalid geometry keeps the previous scroll and a pending anchor for recovery. |
 | `capture_anchor()` / `visible_block()` | Public diagnostics and the split point for callers that mutate the DOM between capture and reflow. |
 | `scroll_by`, `scroll_page`, `scroll_home`, `scroll_end`, `scroll_to` | CSS-pixel actions, all clamped to `0..=max_scroll()`. `false` means no scroll offset changed. |
@@ -39,6 +40,35 @@ terminal.paint_status(text)?;
 
 `Frame` carries the PNG, physical width/height, raster pixel count, scale, and
 the CSS scroll offset that was painted.
+
+## Incremental scroll strips
+
+`paint_scroll_strip` records the full-viewport scene at the new scroll position
+and replays it through the vendored signed scene origin
+(`VelloCpuScenePainter::with_scene_size` + `finish_with_scene_origin`). The strip
+is exactly `width * delta` pixels, so allocation stays below one full frame, and
+its rows match the same rows of a fresh `paint()` for any physical origin,
+including sub-tile and fractional-scale deltas.
+
+Reusing retained pixels is stricter than rendering the strip. The full-frame
+oracle is preserved by falling back to it whenever the renderer has not proven
+that a document row keeps its pixels across the scroll:
+
+- every painted text node (glyph coverage moves by one level with absolute
+  position, even at tile-aligned deltas);
+- gradients, filters/backdrop filters, box shadows, masks, and non-solid
+  root/body (viewport-attached) backgrounds;
+- fixed/sticky content and `background-attachment: fixed`;
+- fixed-height boxes with visible overflow (Blitz culls by box/scrollable
+  overflow, not paint overflow);
+- pending critical resources, active animations, and any document mutation;
+- clipping, images, SVG, curves, transforms, partial alpha, and rounded corners
+  unless the physical scroll delta is a multiple of the 4-row Vello tile;
+- terminal geometry changes and shifts of one viewport height or more.
+
+Only flat axis-aligned solid fills and borders stay eligible at arbitrary
+origins. Falling back is always safe: the pager paints the same `paint()` frame
+it would have painted without the strip path.
 
 ## Geometry policy
 

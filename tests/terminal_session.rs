@@ -13,6 +13,7 @@ mod tmux;
 mod terminal;
 
 use std::{
+    io::Read as _,
     os::fd::RawFd,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -23,7 +24,8 @@ use std::{
 };
 
 use terminal::{
-    CellPixels, EnvironmentHint, FrameStats, Geometry, GraphicsHint, InputBatch, ProbeFailureKind,
+    CellPixels, EnvironmentHint, FrameStats, FrameTransport, Geometry, GraphicsHint, InputBatch,
+    ProbeFailureKind, ScrollOutcome, ScrollPatch, Surface, SurfaceChannels, SurfaceTransport,
     TerminalConfig, TerminalError, TerminalOwner,
 };
 
@@ -83,6 +85,20 @@ impl Pty {
     }
 }
 
+impl Pty {
+    /// Close the master side so subsequent owner writes fail like a vanished
+    /// terminal. The slave stays owned by the test.
+    fn close_master(&mut self) {
+        if self.master >= 0 {
+            // SAFETY: the descriptor was opened by openpty and is closed once.
+            unsafe {
+                libc::close(self.master);
+            }
+            self.master = -1;
+        }
+    }
+}
+
 fn set_winsize_fd(fd: RawFd, size: &libc::winsize) {
     // SAFETY: size is an initialized winsize for this descriptor.
     let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, size) };
@@ -103,7 +119,9 @@ impl Drop for Pty {
     fn drop(&mut self) {
         // SAFETY: both descriptors were opened by openpty and are closed once.
         unsafe {
-            libc::close(self.master);
+            if self.master >= 0 {
+                libc::close(self.master);
+            }
             libc::close(self.slave);
         }
     }
@@ -180,6 +198,203 @@ fn present_captured(owner: &mut TerminalOwner, master: RawFd, png: &[u8]) -> (Fr
     stop.store(true, Ordering::SeqCst);
     let wire = reader.join().expect("drainer");
     (stats, wire)
+}
+
+/// Scriptable fake outer terminal for two-frame commands. It drains the PTY,
+/// records every byte the owner writes, and answers `a=c`/`a=f` replies.
+struct TwoFrameTerminal {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<TwoFrameReplyState>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct TwoFrameReplyState {
+    wire: Vec<u8>,
+    fail_compose: bool,
+    fail_patch: bool,
+    silent_compose: bool,
+    key_on_compose: Option<u8>,
+}
+
+impl TwoFrameTerminal {
+    fn spawn(master: RawFd, image_id: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(TwoFrameReplyState::default()));
+        let reader_stop = Arc::clone(&stop);
+        let reader_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            let compose_marker = b"\x1b_Ga=c,".to_vec();
+            let create_marker = format!("\x1b_Ga=f,f=100,i={image_id},c=1,X=1").into_bytes();
+            let patch_markers = [
+                format!("\x1b_Ga=f,f=24,i={image_id},r=").into_bytes(),
+                format!("\x1b_Ga=f,f=32,i={image_id},r=").into_bytes(),
+            ];
+            let mut compose_seen = 0;
+            let mut create_seen = 0;
+            let mut patch_seen = 0;
+            let mut wire = Vec::new();
+            while !reader_stop.load(Ordering::SeqCst) {
+                let chunk = read_some(master, Duration::from_millis(2));
+                if chunk.is_empty() {
+                    continue;
+                }
+                wire.extend_from_slice(&chunk);
+                reader_state
+                    .lock()
+                    .expect("reply state")
+                    .wire
+                    .extend_from_slice(&chunk);
+
+                let compose_now = count(&wire, &compose_marker);
+                while compose_seen < compose_now {
+                    compose_seen += 1;
+                    let mut state = reader_state.lock().expect("reply state");
+                    if state.silent_compose {
+                        continue;
+                    }
+                    if let Some(key) = state.key_on_compose.take() {
+                        write_master(master, &[key]);
+                    }
+                    let reply = if state.fail_compose {
+                        format!("\x1b_Gi={image_id};ENOENT: source frame not found\x1b\\")
+                    } else {
+                        format!("\x1b_Gi={image_id};OK\x1b\\")
+                    };
+                    write_master(master, reply.as_bytes());
+                }
+
+                let create_now = count(&wire, &create_marker);
+                while create_seen < create_now {
+                    create_seen += 1;
+                    write_master(
+                        master,
+                        format!("\x1b_Gi={image_id},r=2;OK\x1b\\").as_bytes(),
+                    );
+                }
+
+                let patch_now: usize = patch_markers
+                    .iter()
+                    .map(|marker| count(&wire, marker))
+                    .sum();
+                while patch_seen < patch_now {
+                    patch_seen += 1;
+                    let state = reader_state.lock().expect("reply state");
+                    let reply = if state.fail_patch {
+                        format!("\x1b_Gi={image_id};EINVAL: patch rejected\x1b\\")
+                    } else {
+                        let frame = if patch_seen % 2 == 1 { 2 } else { 1 };
+                        format!("\x1b_Gi={image_id},r={frame};OK\x1b\\")
+                    };
+                    drop(state);
+                    write_master(master, reply.as_bytes());
+                }
+            }
+        });
+        Self {
+            stop,
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn set(&self, update: impl FnOnce(&mut TwoFrameReplyState)) {
+        update(&mut self.state.lock().expect("reply state"));
+    }
+
+    fn wire(&self) -> Vec<u8> {
+        self.state.lock().expect("reply state").wire.clone()
+    }
+
+    fn stop(mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("fake terminal");
+        }
+        self.wire()
+    }
+}
+
+fn wait_for_wire(terminal: &TwoFrameTerminal, needle: &[u8]) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let wire = terminal.wire();
+        if contains(&wire, needle) {
+            return wire;
+        }
+        assert!(Instant::now() < deadline, "wire never contained {needle:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn parameter(control: &[u8], key: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(control).ok()?;
+    text.split(',')
+        .find_map(|part| part.strip_prefix(std::str::from_utf8(key).ok()?))
+        .and_then(|value| value.parse().ok())
+}
+
+fn encode_strip_png(width: u32, height: u32, rgba: bool, pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(if rgba {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(pixels).expect("png pixels");
+    }
+    out
+}
+
+fn opaque_strip<T>(width: u32, height: u32, mut pixel: T) -> Vec<u8>
+where
+    T: FnMut(u32, u32) -> [u8; 3],
+{
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            rgb.extend_from_slice(&pixel(x, y));
+        }
+    }
+    encode_strip_png(width, height, false, &rgb)
+}
+
+fn inflate(bytes: &[u8]) -> Vec<u8> {
+    let mut decoder = flate2::read::ZlibDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).expect("zlib patch");
+    out
+}
+
+fn patch_payload(wire: &[u8], frame: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut active = false;
+    for payload in kitty_payloads(wire) {
+        let Some(separator) = payload.iter().position(|byte| *byte == b';') else {
+            active = false;
+            continue;
+        };
+        let control = &payload[..separator];
+        if !control.starts_with(b"a=f") {
+            active = false;
+            continue;
+        }
+        if let Some(echo) = parameter(control, b"r=") {
+            active = echo == frame;
+            if active {
+                out.extend_from_slice(payload_data(&payload));
+            }
+        } else if active && control.starts_with(b"a=f,m=") {
+            out.extend_from_slice(payload_data(&payload));
+        } else {
+            active = false;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +551,157 @@ fn open_with_plan(
     let result = TerminalOwner::from_fds(pty.slave, pty.slave, config);
     service.join().expect("probe service");
     result
+}
+
+/// Fake direct terminal for full-frame surface tests. It drains the PTY,
+/// records every byte, and answers the first `a=T` handshake according to the
+/// selected mode.
+struct SurfaceTerminal {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<SurfaceReplyState>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceReply {
+    Ok,
+    Negative,
+    Silent,
+}
+
+struct SurfaceReplyState {
+    wire: Vec<u8>,
+    reply: SurfaceReply,
+    answered: usize,
+}
+
+impl SurfaceTerminal {
+    fn spawn(master: RawFd, image_id: u32, reply: SurfaceReply) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(SurfaceReplyState {
+            wire: Vec::new(),
+            reply,
+            answered: 0,
+        }));
+        let reader_stop = Arc::clone(&stop);
+        let reader_state = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            let marker = b"\x1b_Ga=T,".to_vec();
+            let mut seen = 0;
+            let mut wire = Vec::new();
+            while !reader_stop.load(Ordering::SeqCst) {
+                let chunk = read_some(master, Duration::from_millis(2));
+                if chunk.is_empty() {
+                    continue;
+                }
+                wire.extend_from_slice(&chunk);
+                reader_state
+                    .lock()
+                    .expect("reply state")
+                    .wire
+                    .extend_from_slice(&chunk);
+                let now = count(&wire, &marker);
+                while seen < now {
+                    seen += 1;
+                    let mut state = reader_state.lock().expect("reply state");
+                    match state.reply {
+                        SurfaceReply::Silent => {}
+                        SurfaceReply::Ok => {
+                            write_master(master, format!("\x1b_Gi={image_id};OK\x1b\\").as_bytes());
+                        }
+                        SurfaceReply::Negative => write_master(
+                            master,
+                            format!("\x1b_Gi={image_id};EINVAL: surface rejected\x1b\\").as_bytes(),
+                        ),
+                    }
+                    state.answered += 1;
+                }
+            }
+        });
+        Self {
+            stop,
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn wire(&self) -> Vec<u8> {
+        self.state.lock().expect("reply state").wire.clone()
+    }
+
+    fn wait_for_frame(&self, timeout: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let wire = self.wire();
+            if contains(&wire, b"\x1b_Ga=T") {
+                // Give the drainer a moment to record the trailing chunks.
+                thread::sleep(Duration::from_millis(20));
+                return self.wire();
+            }
+            assert!(Instant::now() < deadline, "surface frame was never written");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn stop(mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("fake surface terminal");
+        }
+        self.wire()
+    }
+}
+
+/// Concatenate the base64 payload of the full frame that starts with `prefix`.
+fn full_frame_payload(wire: &[u8], prefix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut active = false;
+    for payload in kitty_payloads(wire) {
+        let Some(separator) = payload.iter().position(|byte| *byte == b';') else {
+            continue;
+        };
+        let control = &payload[..separator];
+        if !active {
+            if control.starts_with(prefix) {
+                active = true;
+                out.extend_from_slice(payload_data(&payload));
+            }
+        } else if control.starts_with(b"m=") {
+            out.extend_from_slice(payload_data(&payload));
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn rgb_surface(width: u32, height: u32) -> Vec<u8> {
+    let mut data = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.extend_from_slice(&[
+                (x * 17 + y) as u8,
+                (y * 31 + x * 3) as u8,
+                (x * y + 11) as u8,
+            ]);
+        }
+    }
+    data
+}
+
+fn rgba_surface(width: u32, height: u32) -> Vec<u8> {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            data.extend_from_slice(&[
+                (x * 9) as u8,
+                (y * 13) as u8,
+                (x + y) as u8,
+                if (x + y) % 5 == 0 { 64 } else { 200 },
+            ]);
+        }
+    }
+    data
 }
 
 fn probe_failure(err: TerminalError) -> ProbeFailureKind {
@@ -958,6 +1324,449 @@ fn cleanup_runs_after_interrupt_and_handled_error() {
     ));
 }
 
+fn open_two_frame(pty: &Pty, config: TerminalConfig) -> (TerminalOwner, TwoFrameTerminal, u32) {
+    let owner = open_with_plan(pty, config, ProbePlan::Success).expect("probe");
+    let _ = drain(pty.master);
+    let image_id = owner.image_id();
+    (
+        owner,
+        TwoFrameTerminal::spawn(pty.master, image_id),
+        image_id,
+    )
+}
+
+fn full_frame_png() -> Vec<u8> {
+    fake_png_with_raster(1280, 736, 9000, 9)
+}
+
+#[test]
+fn two_frame_scroll_alternates_slots_and_checks_patch_rectangle() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, image_id) =
+        open_two_frame(&pty, probe_config(2_000).with_frame_editing(true));
+
+    let first = full_frame_png();
+    owner
+        .present_two_frame(&first)
+        .expect("bootstrap two frames");
+    let init_wire = terminal.wire();
+    assert!(contains(&init_wire, b"a=T,f=100"));
+    assert_eq!(count(&init_wire, b"a=f,f=100"), 1);
+    assert!(contains(
+        &init_wire,
+        format!("a=f,f=100,i={image_id},c=1,X=1,s=1280,v=736").as_bytes()
+    ));
+    assert!(owner.two_frame_ready());
+
+    let strip = opaque_strip(1280, 16, |x, y| {
+        [(x % 251) as u8, (y * 13) as u8, ((x + y) % 253) as u8]
+    });
+    let after_init = terminal.wire().len();
+    let outcome = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip,
+            dest_y: 720,
+            delta_y: 16,
+        })
+        .expect("down shift");
+    let ScrollOutcome::Presented(stats) = outcome else {
+        panic!("expected a presented scroll, got {outcome:?}");
+    };
+    assert!(!stats.full_frame);
+    assert_eq!(stats.png_bytes, strip.len());
+    let all_first = wait_for_wire(&terminal, format!("a=a,i={image_id},c=2").as_bytes());
+    let first_update = all_first[after_init..].to_vec();
+    let compose_up = format!("a=c,i={image_id},r=1,c=2,w=1280,h=720,X=0,Y=16,x=0,y=0,C=1,q=0");
+    let patch_up = format!("a=f,f=24,i={image_id},r=2,x=0,y=720,s=1280,v=16,o=z,X=1,q=0");
+    let select_two = format!("a=a,i={image_id},c=2");
+    let compose_at = first_update
+        .windows(compose_up.len())
+        .position(|window| window == compose_up.as_bytes())
+        .expect("compose command");
+    let patch_at = first_update
+        .windows(patch_up.len())
+        .position(|window| window == patch_up.as_bytes())
+        .expect("patch command");
+    let select_at = first_update
+        .windows(select_two.len())
+        .position(|window| window == select_two.as_bytes())
+        .expect("select command");
+    assert!(compose_at < patch_at, "compose before patch");
+    assert!(patch_at < select_at, "patch before select");
+    assert!(!contains(&first_update, b"a=T"));
+    assert!(!contains(&first_update, b"p=1"));
+    assert!(!contains(&first_update, b"U=1"));
+    assert_eq!(count(&first_update, b"a=a,"), 1);
+
+    let raw_pixels: Vec<u8> = (0..16)
+        .flat_map(|y| {
+            (0..1280).flat_map(move |x| [(x % 251) as u8, (y * 13) as u8, ((x + y) % 253) as u8])
+        })
+        .collect();
+    let compressed = patch_payload(&first_update, 2);
+    let decoded = base64_decode(&compressed);
+    assert_eq!(inflate(&decoded), raw_pixels);
+
+    let strip_back = opaque_strip(1280, 16, |x, y| {
+        [
+            (255 - x % 251) as u8,
+            (y * 7) as u8,
+            ((x * 3 + y) % 253) as u8,
+        ]
+    });
+    let before_back = terminal.wire().len();
+    let outcome = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip_back,
+            dest_y: 0,
+            delta_y: -16,
+        })
+        .unwrap_or_else(|err| panic!("up shift: {err:?}"));
+    assert!(matches!(outcome, ScrollOutcome::Presented(_)));
+    let all_second = wait_for_wire(&terminal, format!("a=a,i={image_id},c=1").as_bytes());
+    let second_update = all_second[before_back..].to_vec();
+    assert!(contains(
+        &second_update,
+        format!("a=c,i={image_id},r=2,c=1,w=1280,h=720,X=0,Y=0,x=0,y=16,C=1,q=0").as_bytes()
+    ));
+    assert!(contains(
+        &second_update,
+        format!("a=f,f=24,i={image_id},r=1,x=0,y=0,s=1280,v=16,o=z,X=1,q=0").as_bytes()
+    ));
+    assert!(contains(
+        &second_update,
+        format!("a=a,i={image_id},c=1").as_bytes()
+    ));
+    assert!(!contains(&second_update, b"a=T"));
+
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_scroll_retains_input_and_bounds_missing_reply() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, image_id) =
+        open_two_frame(&pty, probe_config(120).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x40]);
+
+    terminal.set(|state| {
+        state.silent_compose = true;
+        state.key_on_compose = Some(b'j');
+    });
+    let started = Instant::now();
+    let err = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip,
+            dest_y: 720,
+            delta_y: 16,
+        })
+        .expect_err("missing compose reply");
+    assert!(matches!(err, TerminalError::Protocol(_)), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!owner.two_frame_ready());
+    let batch = owner
+        .poll_input(Duration::from_millis(0))
+        .expect("poll")
+        .expect("key typed while waiting");
+    assert_eq!(batch.bytes, b"j");
+
+    // Recovery is a clean full bootstrap, never a reuse of uncertain slots.
+    terminal.set(|state| state.silent_compose = false);
+    let before = terminal.wire().len();
+    owner.present_two_frame(&full_frame_png()).expect("recover");
+    let recovery = terminal.wire()[before..].to_vec();
+    assert!(contains(&recovery, b"a=T,f=100"));
+    assert!(contains(
+        &recovery,
+        format!("a=f,f=100,i={image_id},c=1,X=1,s=1280,v=736").as_bytes()
+    ));
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_protocol_failures_never_select_and_force_full_recovery() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x10]);
+
+    terminal.set(|state| state.fail_compose = true);
+    let before = terminal.wire().len();
+    let err = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip,
+            dest_y: 720,
+            delta_y: 16,
+        })
+        .expect_err("rejected compose");
+    assert!(matches!(err, TerminalError::Protocol(_)), "{err:?}");
+    let rejected = terminal.wire()[before..].to_vec();
+    assert!(!contains(&rejected, b"a=a,"), "never select after failure");
+    assert!(!owner.two_frame_ready());
+
+    terminal.set(|state| state.fail_compose = false);
+    let before = terminal.wire().len();
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("recover compose failure");
+    let recovery = terminal.wire()[before..].to_vec();
+    assert!(contains(&recovery, b"a=T,f=100"));
+    assert!(contains(
+        &recovery,
+        format!("a=f,f=100,i={image_id},c=1,X=1,s=1280,v=736").as_bytes()
+    ));
+
+    // A rejected patch happens after a successful compose but still must not
+    // select the hidden frame.
+    terminal.set(|state| state.fail_patch = true);
+    let before = terminal.wire().len();
+    let err = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip,
+            dest_y: 720,
+            delta_y: 16,
+        })
+        .expect_err("rejected patch");
+    assert!(matches!(err, TerminalError::Protocol(_)), "{err:?}");
+    let rejected = terminal.wire()[before..].to_vec();
+    assert!(contains(&rejected, b"a=c,"));
+    assert!(
+        !contains(&rejected, b"a=a,"),
+        "never select after patch failure"
+    );
+    assert!(!owner.two_frame_ready());
+
+    terminal.set(|state| state.fail_patch = false);
+    let before = terminal.wire().len();
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("recover patch failure");
+    let recovery = terminal.wire()[before..].to_vec();
+    assert!(contains(&recovery, b"a=T,f=100"));
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_invalid_geometry_writes_nothing_and_recovers() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, _image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x20]);
+    let wrong = opaque_strip(640, 16, |x, y| [x as u8, y as u8, 0x20]);
+
+    for (patch, label) in [
+        (
+            ScrollPatch {
+                strip_png: &strip,
+                dest_y: 720,
+                delta_y: 0,
+            },
+            "zero delta",
+        ),
+        (
+            ScrollPatch {
+                strip_png: &strip,
+                dest_y: 720,
+                delta_y: 736,
+            },
+            "full viewport shift",
+        ),
+        (
+            ScrollPatch {
+                strip_png: &strip,
+                dest_y: 704,
+                delta_y: 16,
+            },
+            "wrong destination",
+        ),
+        (
+            ScrollPatch {
+                strip_png: &wrong,
+                dest_y: 720,
+                delta_y: 16,
+            },
+            "wrong strip width",
+        ),
+    ] {
+        if !owner.two_frame_ready() {
+            owner
+                .present_two_frame(&full_frame_png())
+                .expect("re-bootstrap");
+        }
+        let before = terminal.wire().len();
+        let err = owner
+            .present_scroll(patch)
+            .expect_err("invalid geometry must be rejected");
+        assert!(
+            matches!(err, TerminalError::InvalidScrollPatch(_)),
+            "{label}: {err:?}"
+        );
+        assert_eq!(terminal.wire().len(), before, "{label}: writes nothing");
+        assert!(!owner.two_frame_ready(), "{label}");
+    }
+
+    let before = terminal.wire().len();
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("recover invalid geometry");
+    let recovery = terminal.wire()[before..].to_vec();
+    assert!(contains(&recovery, b"a=T,f=100"));
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_resize_requires_full_frame_and_bootstraps_new_identity() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x30]);
+
+    owner.resize(40, 12).expect("resize");
+    assert!(!owner.two_frame_ready());
+    let before = terminal.wire().len();
+    assert_eq!(
+        owner
+            .present_scroll(ScrollPatch {
+                strip_png: &strip,
+                dest_y: 720,
+                delta_y: 16,
+            })
+            .expect("fallback"),
+        ScrollOutcome::NeedsFullFrame
+    );
+    assert_eq!(terminal.wire().len(), before, "fallback writes nothing");
+
+    let resized = fake_png_with_raster(640, 352, 4000, 5);
+    let before = terminal.wire().len();
+    owner
+        .present_two_frame(&resized)
+        .expect("bootstrap resized two frames");
+    let recovery = terminal.wire()[before..].to_vec();
+    assert!(contains(
+        &recovery,
+        format!("a=T,f=100,i={image_id},").as_bytes()
+    ));
+    assert!(contains(&recovery, b",q=2,C=1,c=40,r=11,"));
+    assert!(contains(
+        &recovery,
+        format!("a=f,f=100,i={image_id},c=1,X=1,s=640,v=352").as_bytes()
+    ));
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_write_failure_clears_slots() {
+    let mut pty = Pty::open(80, 24);
+    let (mut owner, terminal, _image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x60]);
+    let _ = terminal.stop();
+    pty.close_master();
+
+    let err = owner
+        .present_scroll(ScrollPatch {
+            strip_png: &strip,
+            dest_y: 720,
+            delta_y: 16,
+        })
+        .expect_err("write to a vanished terminal");
+    assert!(
+        matches!(err, TerminalError::Io { .. } | TerminalError::InputClosed),
+        "{err:?}"
+    );
+    assert!(!owner.two_frame_ready());
+}
+
+#[test]
+fn two_frame_unsupported_terminal_keeps_full_path() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, _image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(false));
+    assert!(!owner.two_frame_supported());
+    let first = full_frame_png();
+    owner.present_two_frame(&first).expect("full path");
+    let first_wire = terminal.wire();
+    assert!(contains(&first_wire, b"a=T,f=100"));
+    assert!(!contains(&first_wire, b"c=1,X=1"));
+
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x40]);
+    let before = terminal.wire().len();
+    assert_eq!(
+        owner
+            .present_scroll(ScrollPatch {
+                strip_png: &strip,
+                dest_y: 720,
+                delta_y: 16,
+            })
+            .expect("unsupported fallback"),
+        ScrollOutcome::NeedsFullFrame
+    );
+    assert_eq!(terminal.wire().len(), before);
+    owner.finish().expect("finish");
+    terminal.stop();
+}
+
+#[test]
+fn two_frame_cleanup_after_interrupt_deletes_image_once() {
+    let pty = Pty::open(80, 24);
+    let (mut owner, terminal, image_id) =
+        open_two_frame(&pty, probe_config(400).with_frame_editing(true));
+    owner
+        .present_two_frame(&full_frame_png())
+        .expect("bootstrap");
+    let strip = opaque_strip(1280, 16, |x, y| [x as u8, y as u8, 0x50]);
+    assert!(matches!(
+        owner
+            .present_scroll(ScrollPatch {
+                strip_png: &strip,
+                dest_y: 720,
+                delta_y: 16,
+            })
+            .unwrap_or_else(|err| panic!("scroll: {err:?}")),
+        ScrollOutcome::Presented(_)
+    ));
+
+    write_master(pty.master, &[0x03]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut interrupt = false;
+    while Instant::now() < deadline && !interrupt {
+        if let Some(batch) = owner.poll_input(Duration::from_millis(50)).expect("poll") {
+            interrupt = batch.interrupt;
+        }
+    }
+    assert!(interrupt, "Ctrl+C interrupt");
+    terminal.stop();
+    owner.finish().expect("finish");
+    let cleanup = drain(pty.master);
+    assert_eq!(
+        count(
+            &cleanup,
+            format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\").as_bytes()
+        ),
+        1
+    );
+}
+
 #[test]
 fn tty_identity_checks_reject_crossed_or_non_tty_descriptors() {
     let pty = Pty::open(80, 24);
@@ -999,4 +1808,286 @@ fn base64_encode(bytes: &[u8]) -> Vec<u8> {
 fn base64_decode(bytes: &[u8]) -> Vec<u8> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     STANDARD.decode(bytes).expect("base64 payload")
+}
+
+// ---------------------------------------------------------------------------
+// Exact-pixel full-frame surface transport
+// ---------------------------------------------------------------------------
+
+fn surface_config(transport: SurfaceTransport) -> TerminalConfig {
+    TerminalConfig::default()
+        .with_probe_budget(Duration::from_millis(400))
+        .with_surface_transport(transport)
+}
+
+fn decode_surface_png(png: &[u8]) -> (Vec<u8>, png::ColorType) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .expect("surface PNG header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("png size")];
+    let output = reader.next_frame(&mut buffer).expect("png frame");
+    buffer.truncate(output.buffer_size());
+    (buffer, output.color_type)
+}
+
+#[test]
+fn zlib_rgb_surface_round_trips_exact_pixels() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Zlib),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+    let terminal = SurfaceTerminal::spawn(pty.master, owner.image_id(), SurfaceReply::Ok);
+
+    let data = rgb_surface(13, 7);
+    let stats = owner
+        .present_surface(Surface {
+            width: 13,
+            height: 7,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect("present rgb surface");
+    assert_eq!(stats.transport, FrameTransport::ZlibRgb);
+    assert!(stats.full_frame);
+    assert_ne!(stats.encoded_bytes, 0);
+
+    let wire = terminal.wait_for_frame(Duration::from_secs(2));
+    let control = format!("a=T,f=24,s=13,v=7,o=z,i={}", owner.image_id());
+    assert!(
+        contains(&wire, control.as_bytes()),
+        "missing zlib RGB control in {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+    let payload = full_frame_payload(&wire, b"a=T,f=24");
+    let compressed = base64_decode(&payload);
+    assert_eq!(inflate(&compressed), data, "zlib RGB decode is not exact");
+    assert_eq!(owner.surface_transport(), SurfaceTransport::Zlib);
+    let _ = terminal.stop();
+}
+
+#[test]
+fn zlib_rgba_surface_round_trips_exact_pixels() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Zlib),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+    let terminal = SurfaceTerminal::spawn(pty.master, owner.image_id(), SurfaceReply::Ok);
+
+    let data = rgba_surface(9, 5);
+    let stats = owner
+        .present_surface(Surface {
+            width: 9,
+            height: 5,
+            channels: SurfaceChannels::Rgba,
+            data: &data,
+        })
+        .expect("present rgba surface");
+    assert_eq!(stats.transport, FrameTransport::ZlibRgba);
+
+    let wire = terminal.wait_for_frame(Duration::from_secs(2));
+    assert!(
+        contains(&wire, b"a=T,f=32,s=9,v=5,o=z,"),
+        "missing zlib RGBA control in {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+    let payload = full_frame_payload(&wire, b"a=T,f=32");
+    let compressed = base64_decode(&payload);
+    assert_eq!(inflate(&compressed), data, "zlib RGBA decode is not exact");
+    let _ = terminal.stop();
+}
+
+#[test]
+fn zlib_handshake_rejection_falls_back_to_png_with_same_pixels() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Zlib),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+    let terminal = SurfaceTerminal::spawn(pty.master, owner.image_id(), SurfaceReply::Negative);
+
+    let data = rgb_surface(11, 4);
+    let stats = owner
+        .present_surface(Surface {
+            width: 11,
+            height: 4,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect("PNG fallback after rejection");
+    assert_eq!(stats.transport, FrameTransport::Png);
+    assert_eq!(owner.surface_transport(), SurfaceTransport::Png);
+    assert!(stats.full_frame);
+
+    let wire = terminal.wait_for_frame(Duration::from_secs(2));
+    assert!(
+        contains(&wire, b"a=d,d=I,"),
+        "rejected zlib frame must be aborted before the PNG retry"
+    );
+    assert!(contains(&wire, b"a=T,f=100,"), "missing PNG full frame");
+    let payload = full_frame_payload(&wire, b"a=T,f=100");
+    let png = base64_decode(&payload);
+    let (decoded, color) = decode_surface_png(&png);
+    assert_eq!(color, png::ColorType::Rgb);
+    assert_eq!(decoded, data, "PNG fallback pixels differ from the surface");
+    let _ = terminal.stop();
+}
+
+#[test]
+fn zlib_handshake_timeout_falls_back_to_png() {
+    let pty = Pty::open(80, 24);
+    let mut config = surface_config(SurfaceTransport::Zlib);
+    config.probe_budget = Duration::from_millis(40);
+    let mut owner = open_with_plan(&pty, config, ProbePlan::Success).expect("owner");
+    let terminal = SurfaceTerminal::spawn(pty.master, owner.image_id(), SurfaceReply::Silent);
+
+    let data = rgb_surface(6, 3);
+    let stats = owner
+        .present_surface(Surface {
+            width: 6,
+            height: 3,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect("PNG fallback after timeout");
+    assert_eq!(stats.transport, FrameTransport::Png);
+    assert_eq!(owner.surface_transport(), SurfaceTransport::Png);
+    let _ = terminal.stop();
+}
+
+#[test]
+fn forced_png_surface_round_trips_exact_pixels() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Png),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+    let terminal = SurfaceTerminal::spawn(pty.master, owner.image_id(), SurfaceReply::Ok);
+
+    let data = rgba_surface(7, 5);
+    let stats = owner
+        .present_surface(Surface {
+            width: 7,
+            height: 5,
+            channels: SurfaceChannels::Rgba,
+            data: &data,
+        })
+        .expect("present png surface");
+    assert_eq!(stats.transport, FrameTransport::Png);
+
+    let wire = terminal.wait_for_frame(Duration::from_secs(2));
+    assert!(contains(&wire, b"a=T,f=100,"));
+    let payload = full_frame_payload(&wire, b"a=T,f=100");
+    let png = base64_decode(&payload);
+    let (decoded, color) = decode_surface_png(&png);
+    assert_eq!(color, png::ColorType::Rgba);
+    assert_eq!(decoded, data, "PNG pixels differ from the surface");
+    let _ = terminal.stop();
+}
+
+#[test]
+fn surface_transport_rejects_invalid_geometry_and_lengths() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Zlib),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+
+    let data = rgb_surface(4, 4);
+    let err = owner
+        .present_surface(Surface {
+            width: 4,
+            height: 4,
+            channels: SurfaceChannels::Rgb,
+            data: &data[..data.len() - 1],
+        })
+        .expect_err("short surface");
+    assert!(matches!(err, TerminalError::InvalidSurface(_)), "{err:?}");
+
+    let err = owner
+        .present_surface(Surface {
+            width: 0,
+            height: 4,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect_err("empty surface");
+    assert!(matches!(err, TerminalError::InvalidSurface(_)), "{err:?}");
+
+    let err = owner
+        .present_surface(Surface {
+            width: 65_536,
+            height: 1,
+            channels: SurfaceChannels::Rgb,
+            data: &[],
+        })
+        .expect_err("u16 dimensions");
+    assert!(matches!(err, TerminalError::InvalidSurface(_)), "{err:?}");
+}
+
+#[test]
+fn surface_png_fallback_respects_the_png_and_encoded_caps() {
+    let pty = Pty::open(80, 24);
+    let mut owner = open_with_plan(
+        &pty,
+        surface_config(SurfaceTransport::Png).with_png_limit(16),
+        ProbePlan::Success,
+    )
+    .expect("owner");
+    let data = rgb_surface(32, 16);
+    let err = owner
+        .present_surface(Surface {
+            width: 32,
+            height: 16,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect_err("png cap");
+    assert!(
+        matches!(
+            err,
+            TerminalError::FrameTooLarge {
+                png_bytes: _,
+                encoded_bytes: 0,
+                limit: 16
+            }
+        ),
+        "{err:?}"
+    );
+
+    let mut encoded = surface_config(SurfaceTransport::Png);
+    encoded.max_encoded_bytes = 8;
+    let mut encoded_owner =
+        open_with_plan(&pty, encoded, ProbePlan::Success).expect("encoded owner");
+    let data = rgb_surface(64, 32);
+    let err = encoded_owner
+        .present_surface(Surface {
+            width: 64,
+            height: 32,
+            channels: SurfaceChannels::Rgb,
+            data: &data,
+        })
+        .expect_err("encoded cap");
+    assert!(
+        matches!(
+            err,
+            TerminalError::FrameTooLarge {
+                encoded_bytes: _,
+                limit: 8,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }

@@ -1,0 +1,33 @@
+[package]
+name = "glyph-atlas-baseline-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "glyph-atlas-baseline-spike"
+path = "src/main.rs"
+
+[dependencies]
+anyrender = "=0.14.0"
+blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = [
+  "svg",
+  "system-fonts",
+  "woff",
+  "text-transform-icu",
+] }
+blitz-html = "=0.3.0-beta.4"
+blitz-paint = "=0.3.0-beta.4"
+blitz-traits = "=0.3.0-beta.4"
+glifo = "0.4"
+# Local vendored Vello CPU 0.3.0. This spike only reads its public API; the
+# product renderer, pager, and default oracle are untouched.
+vello_cpu = { path = "../../vendor/vello_cpu", default-features = false, features = [
+  "std",
+  "png",
+  "text",
+  "u8_pipeline",
+] }
+
+[profile.release]
+strip = true

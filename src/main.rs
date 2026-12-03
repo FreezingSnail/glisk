@@ -32,8 +32,14 @@ use clap::Parser;
 use document::{IngestError, IngestedDocument, Limits};
 use navigation::Navigation;
 use search::Search;
-use terminal::{Geometry, TerminalConfig, TerminalError, TerminalOwner};
-use viewport::{AuthorAnchor, PaintOutcome, ResizeOutcome, ViewGeometry, Viewport as DocViewport};
+use terminal::{
+    Geometry, Surface, SurfaceChannels, SurfaceTransport, TerminalConfig, TerminalError,
+    TerminalOwner,
+};
+use viewport::{
+    AuthorAnchor, PaintOutcome, ResizeOutcome, SurfaceOutcome, ViewGeometry,
+    Viewport as DocViewport,
+};
 
 const MAX_RASTER_PIXELS: u64 = 8_388_608;
 const TEXT_VIEWPORT_WIDTH: u32 = 420;
@@ -112,6 +118,11 @@ struct Args {
     /// Diagnostic: write key=value metrics here when the process exits.
     #[arg(long, hide = true)]
     metrics: Option<String>,
+
+    /// Diagnostic: force the full-frame surface transport (`auto`, `png`, or
+    /// `zlib`). Auto uses zlib RGB/RGBA on verified direct Kitty/Ghostty.
+    #[arg(long, hide = true, default_value = "auto")]
+    surface_transport: String,
 }
 
 fn main() {
@@ -214,7 +225,7 @@ fn run_document(args: &Args, input: &str, started: Instant) -> Result<(), String
         return write_plain_text(&ingested.document);
     }
 
-    match TerminalOwner::open_with_config(TerminalConfig::default()) {
+    match TerminalOwner::open_with_config(terminal_config(args)?) {
         Ok(mut owner) => {
             let result =
                 run_pager_session(args, ingested, baseline, &mut owner, started, true, false);
@@ -229,6 +240,20 @@ fn run_document(args: &Args, input: &str, started: Instant) -> Result<(), String
             eprintln!("glisk: graphics unavailable: {err}; using plain text");
             write_plain_text(&ingested.document)
         }
+    }
+}
+
+/// Build the terminal config, honoring the hidden transport override used by
+/// the paired PNG/zlib benchmark. `auto` keeps the verified default selection.
+fn terminal_config(args: &Args) -> Result<TerminalConfig, String> {
+    let config = TerminalConfig::default();
+    match args.surface_transport.as_str() {
+        "auto" => Ok(config),
+        "png" => Ok(config.with_surface_transport(SurfaceTransport::Png)),
+        "zlib" => Ok(config.with_surface_transport(SurfaceTransport::Zlib)),
+        other => Err(format!(
+            "unknown --surface-transport {other:?}; use auto, png, or zlib"
+        )),
     }
 }
 
@@ -358,24 +383,33 @@ impl Pager {
     fn draw(&mut self, owner: &mut TerminalOwner, args: &Args) -> Result<(), String> {
         match self
             .view
-            .paint()
+            .paint_surface()
             .map_err(|err| format!("cannot paint viewport: {err}"))?
         {
-            PaintOutcome::Frame(frame) => {
+            SurfaceOutcome::Surface(frame) => {
                 self.frames += 1;
                 if let Some(dir) = args.dump_dir.as_deref() {
                     std::fs::create_dir_all(dir)
                         .map_err(|err| format!("cannot create {dir}: {err}"))?;
                     let path = format!("{dir}/frame-{:03}.png", self.frames);
-                    std::fs::write(&path, &frame.png)
+                    let png = frame
+                        .png()
+                        .map_err(|err| format!("cannot encode {path}: {err}"))?;
+                    std::fs::write(&path, &png)
                         .map_err(|err| format!("cannot write {path}: {err}"))?;
                 }
-                if self.frames == 1 {
-                    self.metrics
-                        .push("png_bytes_first_frame", &frame.png.len().to_string());
-                }
+                let channels = if frame.channels == 3 {
+                    SurfaceChannels::Rgb
+                } else {
+                    SurfaceChannels::Rgba
+                };
                 let stats = owner
-                    .present(&frame.png)
+                    .present_surface(Surface {
+                        width: frame.width,
+                        height: frame.height,
+                        channels,
+                        data: &frame.data,
+                    })
                     .map_err(|err| format!("cannot write viewport frame: {err}"))?;
                 if stats.full_frame {
                     self.metrics.count("full_frames");
@@ -384,10 +418,18 @@ impl Pager {
                 }
                 if self.frames == 1 {
                     self.metrics
+                        .push("surface_transport_first_frame", stats.transport.as_str());
+                    self.metrics
+                        .push("surface_bytes_first_frame", &stats.png_bytes.to_string());
+                    self.metrics.push(
+                        "encoded_bytes_first_frame",
+                        &stats.encoded_bytes.to_string(),
+                    );
+                    self.metrics
                         .push("frame_bytes_first_frame", &stats.wire_bytes.to_string());
                 }
             }
-            PaintOutcome::Skipped(reason) => {
+            SurfaceOutcome::Skipped(reason) => {
                 self.metrics.push("last_paint_skipped", &reason.to_string());
             }
         }
@@ -462,6 +504,7 @@ impl Pager {
 
         if args.scripted_actions {
             self.run_scripted_actions(args, owner)?;
+            self.note_view_metrics();
             self.metrics.push("frames", &self.frames.to_string());
             note_rss(&mut self.metrics);
             if write_metrics {
@@ -473,6 +516,7 @@ impl Pager {
         if args.once {
             let _ = io::stdout().flush();
             std::thread::sleep(Duration::from_millis(700));
+            self.note_view_metrics();
             self.metrics.push("frames", &self.frames.to_string());
             note_rss(&mut self.metrics);
             if write_metrics {
@@ -565,12 +609,23 @@ impl Pager {
             }
         };
 
+        self.note_view_metrics();
         self.metrics.push("frames", &self.frames.to_string());
         note_rss(&mut self.metrics);
         if write_metrics {
             self.metrics.write(args.metrics.as_deref())?;
         }
         Ok(exit)
+    }
+
+    /// Record the reader position for diagnostics that drive the live pager
+    /// through a PTY and need to validate scroll displacement, not just the
+    /// rounded percentage in the status row.
+    fn note_view_metrics(&mut self) {
+        self.metrics
+            .push("final_scroll_y", &format!("{:.1}", self.view.scroll_y()));
+        self.metrics
+            .push("max_scroll_y", &format!("{:.1}", self.view.max_scroll()));
     }
 
     fn animation_active(&self, owner: &TerminalOwner) -> bool {
@@ -944,6 +999,9 @@ fn run_pager_session(
     pager.metrics.push("placement", owner.placement_name());
     pager
         .metrics
+        .push("surface_transport", owner.surface_transport().as_str());
+    pager
+        .metrics
         .push("image_id", &owner.image_id().to_string());
     if let Some(summary) = owner.tmux_summary() {
         pager.metrics.push("tmux", &summary);
@@ -982,7 +1040,7 @@ fn run_pager_session(
 // ---------------------------------------------------------------------------
 
 fn run_picker(args: &Args, root: PathBuf, started: Instant) -> Result<(), String> {
-    let mut owner = TerminalOwner::open_with_config(TerminalConfig::default()).map_err(|err| {
+    let mut owner = TerminalOwner::open_with_config(terminal_config(args)?).map_err(|err| {
         format!(
             "picker needs a supported interactive terminal ({err}); {}",
             picker_needs_report_hint()

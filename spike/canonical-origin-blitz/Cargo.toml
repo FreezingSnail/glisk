@@ -1,0 +1,42 @@
+[package]
+name = "canonical-origin-blitz-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "canonical-origin-blitz-spike"
+path = "src/main.rs"
+
+[dependencies]
+anyrender = "=0.14.0"
+blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = [
+  "svg",
+  "system-fonts",
+  "woff",
+  "text-transform-icu",
+] }
+blitz-html = "=0.3.0-beta.4"
+blitz-paint = "=0.3.0-beta.4"
+blitz-traits = "=0.3.0-beta.4"
+base64 = "0.22.1"
+bytes = "1"
+libc = "0.2"
+anyrender_vello_cpu = { path = "vendor/anyrender_vello_cpu" }
+vello_cpu = { path = "vendor/vello_cpu", default-features = false, features = [
+  "std",
+  "png",
+] }
+
+[features]
+# The product pins anyrender_vello_cpu without `filters`, so CSS filter
+# effects are recorded by blitz-paint but ignored by the painter. This feature
+# enables the backend's filter implementation so the filter class exercises the
+# 19.9 edge-pixel finding.
+vello-filters = ["anyrender_vello_cpu/filters"]
+
+[patch.crates-io]
+vello_cpu = { path = "vendor/vello_cpu" }
+
+[profile.release]
+strip = true

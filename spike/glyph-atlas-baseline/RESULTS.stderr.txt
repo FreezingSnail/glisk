@@ -1,0 +1,17 @@
+warning: unnecessary qualification
+   --> $CODE/glisk/vendor/vello_cpu/src/lib.rs:209:12
+    |
+209 |     rows * core::mem::size_of::<coarse::RowState>()
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: requested on the command line with `-W unused-qualifications`
+help: remove the unnecessary path segments
+    |
+209 -     rows * core::mem::size_of::<coarse::RowState>()
+209 +     rows * size_of::<coarse::RowState>()
+    |
+
+warning: `vello_cpu` (lib) generated 1 warning (run `cargo fix --lib -p vello_cpu` to apply 1 suggestion)
+   Compiling glyph-atlas-baseline-spike v0.0.0 ($CODE/glisk/spike/glyph-atlas-baseline)
+    Finished `release` profile [optimized] target(s) in 1.76s
+     Running `target/release/glyph-atlas-baseline-spike`

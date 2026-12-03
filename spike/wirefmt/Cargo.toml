@@ -1,0 +1,29 @@
+[package]
+name = "wirefmt"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "wirefmt"
+path = "src/main.rs"
+
+[lib]
+name = "wirefmt"
+path = "src/lib.rs"
+
+[dependencies]
+anyrender = "=0.14.0"
+anyrender_vello_cpu = "=0.18.0"
+base64 = "0.22.1"
+blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = ["svg", "system-fonts", "woff", "text-transform-icu"] }
+blitz-html = "=0.3.0-beta.4"
+blitz-paint = "=0.3.0-beta.4"
+blitz-traits = "=0.3.0-beta.4"
+flate2 = "1.1.11"
+libc = "0.2"
+png = "0.18.1"
+vello_cpu = { version = "0.3.0", default-features = false, features = ["std", "png"] }
+
+[profile.release]
+strip = true

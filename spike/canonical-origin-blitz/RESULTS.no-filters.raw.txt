@@ -1,0 +1,126 @@
+# Canonical-origin through Blitz paint (glisk-2hp.19.10)
+
+viewport 192x160 physical px, document 340 CSS px, scrolls [0, 13, 37, 61, 97] physical
+
+Feature `vello-filters`: false
+
+## scale 1x (document 340 physical px, 85 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | interior seal rows | detector | conservative verdict |
+|---|---:|---:|---:|---:|---|---|
+| fractional-gradient | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(div) | fallback (style) |
+| text | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| raster-image | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| clipping | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| box-shadow | 2544 px | 2544 px (delta <= 2) | 0 px (delta <= 0) | 4 | eligible | safe @ scroll%4==0 + 8px seal |
+| box-shadow-soft | 33520 px | 33520 px (delta <= 41) | 0 px (delta <= 0) | 64 | shadow-extent:40px(div) | fallback (style) |
+| css-filter | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | filter(div) | fallback (style) |
+| root-background-solid | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| root-background-gradient-doc | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(html) | fallback (style) |
+| root-background-gradient-fixed | 180449 px | 180449 px (delta <= 106) | 0 px (delta <= 0) | >96 | background-image:gradient(html), viewport-background(html) | fallback (style) |
+| body-background-gradient-fixed | 180449 px | 180449 px (delta <= 106) | 0 px (delta <= 0) | >96 | background-image:gradient(body), viewport-background(body) | fallback (style) |
+| position-fixed | 150148 px | 150148 px (delta <= 255) | 0 px (delta <= 0) | >96 | background-image:gradient(div), position:fixed(div) | fallback (style) |
+
+## scale 1.5x (document 510 physical px, 128 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | interior seal rows | detector | conservative verdict |
+|---|---:|---:|---:|---:|---|---|
+| fractional-gradient | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(div) | fallback (style) |
+| text | 60 px | 0 px (delta <= 0) | 15 px (delta <= 255) | 0 | eligible | safe @ scroll%4==0 |
+| raster-image | 16 px | 0 px (delta <= 0) | 24 px (delta <= 1) | 0 | eligible | safe @ scroll%4==0 |
+| clipping | 72 px | 0 px (delta <= 0) | 173 px (delta <= 1) | 0 | eligible | safe @ scroll%4==0 |
+| box-shadow | 3540 px | 3540 px (delta <= 4) | 0 px (delta <= 0) | 8 | eligible | safe @ scroll%4==0 + 16px seal |
+| box-shadow-soft | 31560 px | 31560 px (delta <= 28) | 0 px (delta <= 0) | 64 | shadow-extent:40px(div) | fallback (style) |
+| css-filter | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | filter(div) | fallback (style) |
+| root-background-solid | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| root-background-gradient-doc | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(html) | fallback (style) |
+| root-background-gradient-fixed | 40030 px | 40030 px (delta <= 58) | 0 px (delta <= 0) | 64 | background-image:gradient(html), viewport-background(html) | fallback (style) |
+| body-background-gradient-fixed | 40030 px | 40030 px (delta <= 58) | 0 px (delta <= 0) | 64 | background-image:gradient(body), viewport-background(body) | fallback (style) |
+| position-fixed | 167703 px | 167703 px (delta <= 255) | 0 px (delta <= 0) | >96 | background-image:gradient(div), position:fixed(div) | fallback (style) |
+
+## scale 2x (document 680 physical px, 170 vello rows)
+
+| class | legacy same-row drift | canonical same-row drift | canonical vs legacy full frame | interior seal rows | detector | conservative verdict |
+|---|---:|---:|---:|---:|---|---|
+| fractional-gradient | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(div) | fallback (style) |
+| text | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| raster-image | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| clipping | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| box-shadow | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| box-shadow-soft | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | shadow-extent:40px(div) | fallback (style) |
+| css-filter | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | filter(div) | fallback (style) |
+| root-background-solid | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | eligible | safe @ scroll%4==0 |
+| root-background-gradient-doc | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(html) | fallback (style) |
+| root-background-gradient-fixed | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(html), viewport-background(html) | fallback (style) |
+| body-background-gradient-fixed | 0 px | 0 px (delta <= 0) | 0 px (delta <= 0) | 0 | background-image:gradient(body), viewport-background(body) | fallback (style) |
+| position-fixed | 146918 px | 146918 px (delta <= 255) | 0 px (delta <= 0) | >96 | background-image:gradient(div), position:fixed(div) | fallback (style) |
+
+## tile-alignment probe (canonical vs legacy full frame)
+
+| scale | class | max cross diff, scroll % 4 == 0 | max cross diff, scroll % 4 != 0 |
+|---|---|---:|---:|
+| 1x | text | 0 px | 0 px |
+| 1x | raster-image | 0 px | 0 px |
+| 1x | clipping | 0 px | 0 px |
+| 1x | box-shadow | 0 px | 0 px |
+| 1x | box-shadow-soft | 0 px | 0 px |
+| 1x | root-background-solid | 0 px | 0 px |
+| 1x | fractional-gradient | 0 px | 0 px |
+| 1.5x | text | 0 px | 15 px |
+| 1.5x | raster-image | 0 px | 18 px |
+| 1.5x | clipping | 0 px | 47 px |
+| 1.5x | box-shadow | 0 px | 0 px |
+| 1.5x | box-shadow-soft | 0 px | 0 px |
+| 1.5x | root-background-solid | 0 px | 0 px |
+| 1.5x | fractional-gradient | 0 px | 0 px |
+| 2x | text | 0 px | 0 px |
+| 2x | raster-image | 0 px | 0 px |
+| 2x | clipping | 0 px | 0 px |
+| 2x | box-shadow | 0 px | 0 px |
+| 2x | box-shadow-soft | 0 px | 0 px |
+| 2x | root-background-solid | 0 px | 0 px |
+| 2x | fractional-gradient | 0 px | 0 px |
+
+## tile-aligned reuse probe (scrolls % 4 == 0)
+
+| scale | class | legacy same-row drift | canonical same-row drift | interior seal rows | canonical vs legacy full frame | detector |
+|---|---|---:|---:|---:|---:|---|
+| 1x | text | 0 px | 0 px | 0 | 0 px | eligible |
+| 1x | raster-image | 0 px | 0 px | 0 | 0 px | eligible |
+| 1x | clipping | 0 px | 0 px | 0 | 0 px | eligible |
+| 1x | box-shadow | 3232 px | 3232 px | 8 | 0 px | eligible |
+| 1x | box-shadow-soft | 34288 px | 34288 px | 64 | 0 px | shadow-extent:40px(div) |
+| 1x | root-background-solid | 0 px | 0 px | 0 | 0 px | eligible |
+| 1x | fractional-gradient | 0 px | 0 px | 0 | 0 px | background-image:gradient(div) |
+| 1.5x | text | 0 px | 0 px | 0 | 0 px | eligible |
+| 1.5x | raster-image | 0 px | 0 px | 0 | 0 px | eligible |
+| 1.5x | clipping | 0 px | 0 px | 0 | 0 px | eligible |
+| 1.5x | box-shadow | 5139 px | 5139 px | 16 | 0 px | eligible |
+| 1.5x | box-shadow-soft | 32328 px | 32328 px | 64 | 0 px | shadow-extent:40px(div) |
+| 1.5x | root-background-solid | 0 px | 0 px | 0 | 0 px | eligible |
+| 1.5x | fractional-gradient | 0 px | 0 px | 0 | 0 px | background-image:gradient(div) |
+| 2x | text | 0 px | 0 px | 0 | 0 px | eligible |
+| 2x | raster-image | 0 px | 0 px | 0 | 0 px | eligible |
+| 2x | clipping | 0 px | 0 px | 0 | 0 px | eligible |
+| 2x | box-shadow | 0 px | 0 px | 0 | 0 px | eligible |
+| 2x | box-shadow-soft | 0 px | 0 px | 0 | 0 px | shadow-extent:40px(div) |
+| 2x | root-background-solid | 0 px | 0 px | 0 | 0 px | eligible |
+| 2x | fractional-gradient | 0 px | 0 px | 0 | 0 px | background-image:gradient(div) |
+
+## cost and bounds
+
+| scale | doc px | raster target | band overhead | scene row state | legacy paint median | canonical paint median | detector median |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1x | 340 | 122880 B | 2304 B | 8160 B | 0.414 ms | 0.438 ms | 0.017 ms |
+| 1.5x | 510 | 122880 B | 2304 B | 12288 B | 0.321 ms | 0.329 ms | 0.017 ms |
+| 2x | 680 | 122880 B | 2304 B | 16320 B | 0.253 ms | 0.259 ms | 0.017 ms |
+
+## u16 scene-height cap
+
+| scale | max canonical CSS height |
+|---|---:|
+| 1x | 65535 CSS px |
+| 1.5x | 43690 CSS px |
+| 2x | 32768 CSS px |
+
+peak process RSS: 29016064 B

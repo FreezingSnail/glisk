@@ -1,0 +1,218 @@
+# Glyph atlas baseline spike results
+
+viewport 220x140 CSS px, scales [1.0, 1.5, 2.0], scroll deltas [4, 8, 12, 16, 20, 24, 40, 80] physical px
+allocator bookkeeping active; atlas page constants are 67108864 bytes (4096x4096 RGBA) for the vendored crate
+
+## scale 1x (220x140 physical px, 7 recorded glyph runs, 0 non-solid)
+
+### Full-frame default vs atlas (same content position)
+
+| content shift | pixels | channels | max | bbox | sample locations |
+|---:|---:|---:|---:|---|---|
+| -20 | 3069 | 3069 | 31 | (0,0)-(208,139) | (7,0) (8,0) (9,0) (10,0) (16,0) (21,0) (22,0) (26,0) (27,0) (29,0) (30,0) (31,0) |
+| +0 | 2693 | 2693 | 31 | (0,2)-(208,139) | (65,2) (66,2) (67,2) (68,2) (103,2) (106,2) (107,2) (65,3) (68,3) (103,3) (107,3) (65,4) |
+| +20 | 2303 | 2303 | 31 | (0,22)-(201,139) | (65,22) (66,22) (67,22) (68,22) (103,22) (106,22) (107,22) (65,23) (68,23) (103,23) (107,23) (65,24) |
+
+### Same-document-row parity: glyph-text
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 0/0 | 0/0 | 0/0 | 3 | 1 | 12 |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 5 | 1 | 16 |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+
+### Same-document-row parity: fractional-paths
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| default-direct | content- | 0/0 | 0/0 | 1/1 | 1/1 | 2/1 | 2/1 | 1/1 | 1/1 | 8 | 1 | 12 |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 1/1 | 1/1 | 2/1 | 2/1 | 1/1 | 1/1 | 8 | 1 | 12 |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 1/1 | 1/1 | 2/1 | 2/1 | 1/1 | 1/1 | 8 | 1 | 12 |
+
+### Same-document-row parity: mixed-glyph-path
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 0/0 | 0/0 | 0/0 | 3 | 1 | 12 |
+| default-direct | content- | 0/0 | 0/0 | 1/1 | 2/1 | 3/1 | 3/1 | 2/1 | 2/1 | 13 | 1 | 12 |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 1/1 | 1/1 | 2/1 | 2/1 | 1/1 | 1/1 | 8 | 1 | 12 |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 1/1 | 1/1 | 2/1 | 2/1 | 1/1 | 1/1 | 8 | 1 | 12 |
+
+### Atlas cache/order sensitivity (same glyph set, reversed run order)
+
+| mode | pixels | channels | max | bbox | sample locations |
+|---|---:|---:|---:|---|---|
+| atlas-cold | 0 | 0 | 0 | - | - |
+| atlas-warm | 0 | 0 | 0 | - | - |
+
+### Hinting/font matrix (delta 20, both directions)
+
+| font | hint | default px down/up | atlas-warm px down/up | default vs atlas frame px/ch/max |
+|---|---|---:|---:|---:|
+| recorded | true | 1/1 | 0/0 | 2693/2693/31 |
+| recorded | false | 0/0 | 0/0 | 3289/3289/31 |
+| sans | true | 0/0 | 0/0 | 2898/2898/31 |
+| sans | false | 0/0 | 0/0 | 3149/3149/31 |
+
+### Cost and memory (glyph fixture)
+
+| mode | median ms | p95 ms | cold net B | cold peak B | warm net B | implied atlas pages |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 0.164 | 0.184 | 113532 | 167813 | - | 0 |
+| atlas-cold | 5.719 | 5.867 | 67447248 | 67668245 | - | 1 |
+| atlas-warm | 0.058 | 0.067 | - | - | 0 | 1 |
+
+Atlas cold allocation over default: 67333716 B (~64.2 MiB), consistent with 1 lazily allocated 4096x4096 RGBA page(s).
+
+## scale 1.5x (330x210 physical px, 7 recorded glyph runs, 0 non-solid)
+
+### Full-frame default vs atlas (same content position)
+
+| content shift | pixels | channels | max | bbox | sample locations |
+|---:|---:|---:|---:|---|---|
+| -20 | 4930 | 4930 | 31 | (0,0)-(311,206) | (4,0) (10,0) (20,0) (27,0) (31,0) (32,0) (37,0) (38,0) (47,0) (48,0) (54,0) (60,0) |
+| +0 | 4467 | 4467 | 31 | (0,4)-(311,209) | (98,4) (99,4) (100,4) (101,4) (102,4) (103,4) (155,4) (156,4) (158,4) (159,4) (160,4) (98,5) |
+| +20 | 4379 | 4379 | 31 | (0,24)-(311,209) | (98,24) (99,24) (100,24) (101,24) (102,24) (103,24) (155,24) (156,24) (158,24) (159,24) (160,24) (98,25) |
+
+### Same-document-row parity: glyph-text
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+
+### Same-document-row parity: fractional-paths
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+
+### Same-document-row parity: mixed-glyph-path
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content+ | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 6 | 1 | 12 |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+
+### Atlas cache/order sensitivity (same glyph set, reversed run order)
+
+| mode | pixels | channels | max | bbox | sample locations |
+|---|---:|---:|---:|---|---|
+| atlas-cold | 1 | 1 | 1 | (111,79)-(111,79) | (111,79) |
+| atlas-warm | 0 | 0 | 0 | - | - |
+
+### Hinting/font matrix (delta 20, both directions)
+
+| font | hint | default px down/up | atlas-warm px down/up | default vs atlas frame px/ch/max |
+|---|---|---:|---:|---:|
+| recorded | true | 0/0 | 0/0 | 4467/4467/31 |
+| recorded | false | 0/0 | 0/0 | 4931/4931/31 |
+| sans | true | 0/0 | 0/0 | 4508/4508/31 |
+| sans | false | 0/0 | 0/0 | 4854/4854/31 |
+
+### Cost and memory (glyph fixture)
+
+| mode | median ms | p95 ms | cold net B | cold peak B | warm net B | implied atlas pages |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 0.195 | 0.207 | 113532 | 203135 | - | 0 |
+| atlas-cold | 5.707 | 6.082 | 67445648 | 67689195 | - | 1 |
+| atlas-warm | 0.092 | 0.094 | - | - | 0 | 1 |
+
+Atlas cold allocation over default: 67332116 B (~64.2 MiB), consistent with 1 lazily allocated 4096x4096 RGBA page(s).
+
+## scale 2x (440x280 physical px, 7 recorded glyph runs, 0 non-solid)
+
+### Full-frame default vs atlas (same content position)
+
+| content shift | pixels | channels | max | bbox | sample locations |
+|---:|---:|---:|---:|---|---|
+| -20 | 6709 | 6709 | 32 | (0,0)-(415,279) | (14,0) (23,0) (47,0) (48,0) (49,0) (66,0) (67,0) (86,0) (87,0) (104,0) (105,0) (111,0) |
+| +0 | 5876 | 5876 | 32 | (0,5)-(415,279) | (131,5) (132,5) (133,5) (135,5) (136,5) (137,5) (208,5) (210,5) (212,5) (213,5) (214,5) (130,6) |
+| +20 | 5783 | 5783 | 32 | (0,25)-(415,273) | (131,25) (132,25) (133,25) (135,25) (136,25) (137,25) (208,25) (210,25) (212,25) (213,25) (214,25) (130,26) |
+
+### Same-document-row parity: glyph-text
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+
+### Same-document-row parity: fractional-paths
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+
+### Same-document-row parity: mixed-glyph-path
+
+| mode | direction | 4 | 8 | 12 | 16 | 20 | 24 | 40 | 80 | total px | max | worst delta |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| default-direct | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| default-direct | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+| atlas-cold | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-cold | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+| atlas-warm | content+ | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 0 | 0 | - |
+| atlas-warm | content- | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 | 1/1 | 1/1 | 1/1 | 3 | 1 | 24 |
+
+### Atlas cache/order sensitivity (same glyph set, reversed run order)
+
+| mode | pixels | channels | max | bbox | sample locations |
+|---|---:|---:|---:|---|---|
+| atlas-cold | 2 | 2 | 1 | (177,112)-(210,238) | (210,112) (177,238) |
+| atlas-warm | 0 | 0 | 0 | - | - |
+
+### Hinting/font matrix (delta 20, both directions)
+
+| font | hint | default px down/up | atlas-warm px down/up | default vs atlas frame px/ch/max |
+|---|---|---:|---:|---:|
+| recorded | true | 0/0 | 0/0 | 5876/5876/32 |
+| recorded | false | 0/0 | 0/0 | 6555/6555/32 |
+| sans | true | 1/0 | 0/0 | 5881/5881/39 |
+| sans | false | 1/0 | 0/0 | 6156/6156/34 |
+
+### Cost and memory (glyph fixture)
+
+| mode | median ms | p95 ms | cold net B | cold peak B | warm net B | implied atlas pages |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 0.226 | 0.240 | 113532 | 215418 | - | 0 |
+| atlas-cold | 6.052 | 6.409 | 67474224 | 67719730 | - | 1 |
+| atlas-warm | 0.125 | 0.128 | - | - | 0 | 1 |
+
+Atlas cold allocation over default: 67360692 B (~64.2 MiB), consistent with 1 lazily allocated 4096x4096 RGBA page(s).
+
+## Notes
+
+- The default column is the unchanged `render()` path (`atlas_cache(false)`); no product renderer, config, pager, or oracle file was modified.
+- Product `Viewport::paint` constructs a new `VelloCpuScenePainter` (new `Resources`) per frame, which corresponds to `atlas-cold`, not `atlas-warm`.
+- `atlas-warm` deliberately persists one `Resources` across the pair of frames; that is a follow-on product change, not current behavior.
+- Fractional paths are unaffected by the glyph atlas flag; a mixed scene can only become exact once path coverage also samples at a stable document coordinate.

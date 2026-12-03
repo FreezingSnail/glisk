@@ -30,6 +30,7 @@
 //! ordinary pane output.
 
 use std::{
+    collections::VecDeque,
     env,
     ffi::OsString,
     fmt,
@@ -40,6 +41,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use flate2::{Compression, write::ZlibEncoder};
 
 use crate::tmux::{self, TmuxError, TmuxPane};
 
@@ -77,6 +79,65 @@ fn png_raster_size(png: &[u8]) -> Option<(u32, u32)> {
     let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
     (width > 0 && height > 0).then_some((width, height))
 }
+#[derive(Debug, Clone, Copy)]
+enum PayloadKind {
+    Png,
+    Zlib(SurfaceChannels),
+}
+
+impl PayloadKind {
+    /// Kitty control fragment ending in a comma, shared by every chunk header.
+    fn format_field(self, width: u32, height: u32) -> String {
+        match self {
+            Self::Png => "f=100,".to_string(),
+            Self::Zlib(channels) => format!("f={},s={width},v={height},o=z,", channels.format_id()),
+        }
+    }
+
+    fn frame_transport(self) -> FrameTransport {
+        match self {
+            Self::Png => FrameTransport::Png,
+            Self::Zlib(channels) => channels.frame_transport(),
+        }
+    }
+}
+
+/// zlib level 1 (fast) straight RGB/RGBA. Matches the measured wire-format
+/// recommendation: it compresses in a few milliseconds and the terminal
+/// decodes it faster than PNG.
+fn compress_surface(surface: &Surface<'_>) -> Result<Vec<u8>, TerminalError> {
+    use std::io::Write as _;
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(surface.data)
+        .map_err(|err| TerminalError::SurfaceEncode(format!("zlib: {err}")))?;
+    encoder
+        .finish()
+        .map_err(|err| TerminalError::SurfaceEncode(format!("zlib: {err}")))
+}
+
+/// Encode a surface as PNG for the fallback path. This is intentionally only
+/// reached when zlib is unavailable, rejected, or over the encoded cap.
+fn encode_surface_png(surface: &Surface<'_>) -> Result<Vec<u8>, TerminalError> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, surface.width, surface.height);
+        encoder.set_color(match surface.channels {
+            SurfaceChannels::Rgb => png::ColorType::Rgb,
+            SurfaceChannels::Rgba => png::ColorType::Rgba,
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| TerminalError::SurfaceEncode(err.to_string()))?;
+        writer
+            .write_image_data(surface.data)
+            .map_err(|err| TerminalError::SurfaceEncode(err.to_string()))?;
+    }
+    Ok(out)
+}
+
 const SAVE_CURSOR: &[u8] = b"\x1b7";
 const RESTORE_CURSOR: &[u8] = b"\x1b8";
 // Button events and wheel reports, encoded as SGR cell coordinates. These
@@ -155,6 +216,16 @@ pub enum TerminalError {
     Geometry(GeometryError),
     Tmux(TmuxError),
     InvalidPng,
+    /// A raw surface had inconsistent dimensions, channels, or length.
+    InvalidSurface(String),
+    /// Encoding a raw surface as the PNG fallback failed.
+    SurfaceEncode(String),
+    /// A two-frame scroll patch was malformed or did not fit the established
+    /// image geometry. No scroll commands were written.
+    InvalidScrollPatch(String),
+    /// A compose, patch, or frame-copy reply was negative, unexpected, or
+    /// missing before the bounded deadline.
+    Protocol(String),
     FrameTooLarge {
         png_bytes: usize,
         encoded_bytes: usize,
@@ -183,6 +254,10 @@ impl fmt::Display for TerminalError {
             Self::Geometry(err) => write!(f, "{err}"),
             Self::Tmux(err) => write!(f, "{err}"),
             Self::InvalidPng => write!(f, "frame is not a PNG"),
+            Self::InvalidSurface(detail) => write!(f, "invalid surface: {detail}"),
+            Self::SurfaceEncode(detail) => write!(f, "surface PNG encode failed: {detail}"),
+            Self::InvalidScrollPatch(detail) => write!(f, "invalid scroll patch: {detail}"),
+            Self::Protocol(detail) => write!(f, "terminal protocol: {detail}"),
             Self::FrameTooLarge {
                 png_bytes,
                 encoded_bytes,
@@ -364,6 +439,34 @@ fn classify_graphics(
 
 /// First Ghostty version with the verified `a=f` existing-frame overwrite path.
 const MIN_FRAME_EDITING_GHOSTTY: (u32, u32) = (1, 4);
+
+/// Pick the default full-frame transport from evidence already collected.
+///
+/// Kitty's protocol defines zlib-compressed direct data (`o=z`), and the
+/// direct Ghostty 1.4.0 path with frame editing is the verified renderer. Both
+/// still keep the PNG fallback: the first zlib full frame requires an `OK`
+/// reply, and any failure downgrades the session. Any other environment stays
+/// on PNG.
+fn default_surface_transport(
+    environment: &EnvironmentHint,
+    identity: Option<&TerminalIdentity>,
+    frame_editing: bool,
+) -> SurfaceTransport {
+    let identity_named =
+        |name: &str| identity.is_some_and(|identity| identity.name.eq_ignore_ascii_case(name));
+    let kitty = matches!(environment.graphics, GraphicsHint::Kitty)
+        || environment.kitty_window
+        || identity_named("kitty");
+    let ghostty =
+        matches!(environment.graphics, GraphicsHint::Ghostty) || identity_named("ghostty");
+    if kitty {
+        return SurfaceTransport::Zlib;
+    }
+    if ghostty && frame_editing {
+        return SurfaceTransport::Zlib;
+    }
+    SurfaceTransport::Png
+}
 
 fn parse_program_version(value: &str) -> Option<(u32, u32)> {
     let value = value.trim();
@@ -606,6 +709,10 @@ pub struct TerminalConfig {
     /// Override the terminal's frame-editing capability. `None` uses the
     /// verified Ghostty gate for direct terminals and tmux detection for panes.
     pub frame_editing: Option<bool>,
+    /// Override the full-frame surface transport. `None` selects zlib RGB/RGBA
+    /// only for direct Kitty/Ghostty terminals that passed the graphics probe,
+    /// and PNG everywhere else. tmux always defaults to PNG.
+    pub surface_transport: Option<SurfaceTransport>,
     /// Test-only environment override so PTY tests do not depend on the
     /// developer's shell.
     #[cfg(test)]
@@ -623,6 +730,7 @@ impl Default for TerminalConfig {
             max_encoded_bytes: MAX_ENCODED_BYTES,
             max_raster_pixels: MAX_RASTER_PIXELS,
             frame_editing: None,
+            surface_transport: None,
             #[cfg(test)]
             environment: None,
         }
@@ -682,6 +790,11 @@ impl TerminalConfig {
     #[cfg(test)]
     pub fn with_frame_editing(mut self, supported: bool) -> Self {
         self.frame_editing = Some(supported);
+        self
+    }
+
+    pub fn with_surface_transport(mut self, transport: SurfaceTransport) -> Self {
+        self.surface_transport = Some(transport);
         self
     }
 
@@ -900,7 +1013,7 @@ impl CellDims {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KittyReply {
-    Ok,
+    Ok { frame: Option<u32> },
     Negative(String),
 }
 
@@ -908,7 +1021,7 @@ enum KittyReply {
 struct Scan {
     keys: Vec<u8>,
     cell: Option<CellDims>,
-    kitty: Option<KittyReply>,
+    kitty: Vec<KittyReply>,
     unexpected: Option<String>,
     incomplete: bool,
     saw_protocol: bool,
@@ -921,6 +1034,12 @@ struct Scan {
 /// length; anything left is an incomplete escape sequence that the caller must
 /// retain for the next read.
 fn scan_bytes(bytes: &[u8]) -> (usize, Scan) {
+    scan_bytes_for_image(bytes, PROBE_IMAGE_ID)
+}
+
+/// Scan replies addressed to `image_id`. The probe uses its own image id; the
+/// live owner uses its viewport id while waiting for compose/patch replies.
+fn scan_bytes_for_image(bytes: &[u8], image_id: u32) -> (usize, Scan) {
     let mut scan = Scan::default();
     let mut i = 0;
     while i < bytes.len() {
@@ -979,8 +1098,8 @@ fn scan_bytes(bytes: &[u8]) -> (usize, Scan) {
                     continue;
                 }
                 scan.saw_protocol = true;
-                match parse_kitty_payload(payload) {
-                    Ok(reply) => scan.kitty = Some(reply),
+                match parse_kitty_payload(payload, image_id) {
+                    Ok(reply) => scan.kitty.push(reply),
                     Err(detail) => scan.unexpected = Some(detail),
                 }
                 i = consumed;
@@ -1071,7 +1190,7 @@ fn parse_u16(bytes: &[u8]) -> Option<u16> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-fn parse_kitty_payload(payload: &[u8]) -> Result<KittyReply, String> {
+fn parse_kitty_payload(payload: &[u8], expected_image_id: u32) -> Result<KittyReply, String> {
     let body = payload
         .strip_prefix(b"G")
         .ok_or_else(|| "malformed Kitty APC".to_string())?;
@@ -1081,13 +1200,16 @@ fn parse_kitty_payload(payload: &[u8]) -> Result<KittyReply, String> {
     let control = &body[..semi];
     let message = &body[semi + 1..];
     let mut id = None;
+    let mut frame = None;
     for key in control.split(|b| *b == b',') {
         if let Some(value) = key.strip_prefix(b"i=") {
             id = parse_u32(value);
+        } else if let Some(value) = key.strip_prefix(b"r=") {
+            frame = parse_u32(value);
         }
     }
     match id {
-        Some(id) if id == PROBE_IMAGE_ID => {}
+        Some(id) if id == expected_image_id => {}
         Some(id) => {
             return Err(format!("Kitty reply for foreign image id {id}"));
         }
@@ -1095,7 +1217,7 @@ fn parse_kitty_payload(payload: &[u8]) -> Result<KittyReply, String> {
     }
     let text = String::from_utf8_lossy(message);
     if text == "OK" {
-        Ok(KittyReply::Ok)
+        Ok(KittyReply::Ok { frame })
     } else if text.starts_with('E') {
         Ok(KittyReply::Negative(text.into_owned()))
     } else {
@@ -1165,7 +1287,7 @@ fn probe_terminal(
         if let Some(cell_dims) = scan.cell {
             cell = Some(cell_dims);
         }
-        if let Some(reply) = scan.kitty {
+        for reply in scan.kitty {
             if let KittyReply::Negative(detail) = &reply {
                 return Err(ProbeError {
                     kind: ProbeFailureKind::UnsupportedGraphics,
@@ -1263,7 +1385,7 @@ fn probe_terminal(
     }
 
     match (graphics, cell) {
-        (Some(KittyReply::Ok), Some(dims)) => match dims.cell() {
+        (Some(KittyReply::Ok { .. }), Some(dims)) => match dims.cell() {
             Some(cell) => {
                 *tail = buffer;
                 Ok(ProbeReport {
@@ -1278,7 +1400,7 @@ fn probe_terminal(
                 elapsed,
             }),
         },
-        (Some(KittyReply::Ok), None) => Err(ProbeError {
+        (Some(KittyReply::Ok { .. }), None) => Err(ProbeError {
             kind: if incomplete {
                 ProbeFailureKind::IncompleteReply
             } else {
@@ -1331,6 +1453,90 @@ impl InputBatch {
     }
 }
 // ---------------------------------------------------------------------------
+// Surface transport
+// ---------------------------------------------------------------------------
+
+/// How full frames reach the terminal.
+///
+/// `Zlib` is the exact-pixel upgrade: straight RGB/RGBA pixels compressed with
+/// zlib (`f=24`/`f=32,o=z`). `Png` is the universal fallback for tmux,
+/// unverified terminals, encode failures, and anything above the encoded cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceTransport {
+    Png,
+    Zlib,
+}
+
+impl SurfaceTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Zlib => "zlib",
+        }
+    }
+}
+
+/// The wire format actually used by one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameTransport {
+    Png,
+    ZlibRgb,
+    ZlibRgba,
+}
+
+impl FrameTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::ZlibRgb => "zlib-rgb",
+            Self::ZlibRgba => "zlib-rgba",
+        }
+    }
+}
+
+/// Straight, un-premultiplied pixels for one full viewport surface.
+///
+/// Opaque frames carry three channels and use Kitty `f=24`; frames with any
+/// transparency carry four channels and use `f=32`. The terminal never
+/// interprets the alpha channel for RGB data.
+#[derive(Debug, Clone, Copy)]
+pub struct Surface<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub channels: SurfaceChannels,
+    pub data: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceChannels {
+    Rgb,
+    Rgba,
+}
+
+impl SurfaceChannels {
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+
+    fn format_id(self) -> u8 {
+        match self {
+            Self::Rgb => 24,
+            Self::Rgba => 32,
+        }
+    }
+
+    fn frame_transport(self) -> FrameTransport {
+        match self {
+            Self::Rgb => FrameTransport::ZlibRgb,
+            Self::Rgba => FrameTransport::ZlibRgba,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Frame reporting
 // ---------------------------------------------------------------------------
 
@@ -1343,6 +1549,44 @@ pub struct FrameStats {
     /// True when the frame re-established the image/placement with `a=T`
     /// instead of editing an existing frame.
     pub full_frame: bool,
+    /// Wire format used for this frame.
+    pub transport: FrameTransport,
+}
+
+/// One bounded two-frame scroll step.
+///
+/// `strip_png` must contain exactly the newly exposed rows: `abs(delta_y)` rows
+/// at the full raster width. The terminal decodes it, checks the rectangle, and
+/// re-encodes it as bounded zlib RGB or RGBA for an `a=f` patch.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollPatch<'a> {
+    /// PNG of the newly exposed strip, exactly `raster_width × |delta_y|`.
+    pub strip_png: &'a [u8],
+    /// Physical destination row of the strip (`0` when scrolling up, the
+    /// bottom edge when scrolling down).
+    pub dest_y: u32,
+    /// Signed physical shift of retained content. Positive means content moved
+    /// toward the top (the caller scrolled down), so the strip is at the
+    /// bottom. Negative means the strip is at the top.
+    pub delta_y: i32,
+}
+
+/// Result of [`TerminalOwner::present_scroll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollOutcome {
+    /// The hidden frame was composed, patched, and selected.
+    Presented(FrameStats),
+    /// This terminal, current state, or identity cannot accept the patch. No
+    /// scroll output was written; present a full frame instead.
+    NeedsFullFrame,
+}
+
+/// Two materialized frames under one image and one stable placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TwoFrameState {
+    identity: FrameIdentity,
+    /// Currently selected Kitty frame number: root `1` or the second frame `2`.
+    visible: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,6 +1626,8 @@ pub struct TerminalOwner {
     keys_pending: Vec<u8>,
     /// Incomplete escape sequence retained between reads.
     input_buffer: Vec<u8>,
+    /// Owner-image replies read while waiting but belonging to a later step.
+    pending_replies: VecDeque<KittyReply>,
     image_owned: bool,
     finished: bool,
     /// Last bounded tmux visibility/geometry re-check.
@@ -1392,10 +1638,20 @@ pub struct TerminalOwner {
     tmux_grid_size: Option<(u16, u16)>,
     /// The terminal accepts in-place Kitty frame edits (`a=f,r=1,X=1`).
     frame_editing: bool,
+    /// Selected full-frame wire format for this session.
+    surface_transport: SurfaceTransport,
+    /// One successful zlib full frame completed the terminal handshake.
+    zlib_confirmed: bool,
+    /// Environment evidence already verifies Ghostty 1.4+, so zlib support is
+    /// known and the first full frame does not need a synchronous reply.
+    zlib_trusted: bool,
     /// Identity of the image and placement established by the last full upload.
     frame_identity: Option<FrameIdentity>,
     /// The next frame must be a full transmit-and-place, not a frame edit.
     force_full_frame: bool,
+    /// Opt-in two-frame state. `None` means [`Self::present_scroll`] must not
+    /// write and the caller must present a full frame.
+    two_frame: Option<TwoFrameState>,
 }
 
 impl fmt::Debug for TerminalOwner {
@@ -1542,6 +1798,16 @@ impl TerminalOwner {
                         .as_ref()
                         .is_some_and(TerminalIdentity::supports_frame_editing),
                 });
+        let surface_transport = config.surface_transport.unwrap_or_else(|| {
+            default_surface_transport(&environment, probe.xtversion.as_ref(), frame_editing)
+        });
+        // Verified Ghostty 1.4+ (environment or XTVERSION) is also the
+        // measured zlib implementation, so no extra round trip is needed.
+        let zlib_trusted = environment.frame_editing_evidence() == FrameEditingEvidence::Supported
+            || probe
+                .xtversion
+                .as_ref()
+                .is_some_and(TerminalIdentity::supports_frame_editing);
         Ok(Self {
             input_fd,
             output_fd,
@@ -1556,14 +1822,19 @@ impl TerminalOwner {
             placement: Placement::Direct,
             keys_pending: pending_keys,
             input_buffer: pending_input,
+            pending_replies: VecDeque::new(),
             image_owned: false,
             finished: false,
             tmux_last_sync: Instant::now(),
             tmux_repaint: false,
             tmux_grid_size: None,
             frame_editing,
+            surface_transport,
+            zlib_confirmed: false,
+            zlib_trusted,
             frame_identity: None,
             force_full_frame: false,
+            two_frame: None,
         })
     }
 
@@ -1621,6 +1892,10 @@ impl TerminalOwner {
         // client, the version with the verified frame-edit path.
         let environment = EnvironmentHint::detect();
         let frame_editing = config.frame_editing.unwrap_or(true);
+        // tmux passthrough stays on the universal PNG transport: a pane cannot
+        // observe whether the outer terminal accepted `o=z`, so it must not
+        // risk a silently dropped frame.
+        let surface_transport = config.surface_transport.unwrap_or(SurfaceTransport::Png);
         Ok(Self {
             input_fd,
             output_fd,
@@ -1639,14 +1914,19 @@ impl TerminalOwner {
             image_id: tmux::session_image_id(),
             keys_pending: Vec::new(),
             input_buffer: Vec::new(),
+            pending_replies: VecDeque::new(),
             image_owned: false,
             finished: false,
             tmux_last_sync: Instant::now(),
             tmux_repaint: false,
             tmux_grid_size: None,
             frame_editing,
+            surface_transport,
+            zlib_confirmed: false,
+            zlib_trusted: false,
             frame_identity: None,
             force_full_frame: false,
+            two_frame: None,
         })
     }
 
@@ -1699,6 +1979,25 @@ impl TerminalOwner {
         self.frame_editing
     }
 
+    /// Selected full-frame transport. The first zlib frame may still downgrade
+    /// to PNG if the terminal rejects the handshake.
+    pub fn surface_transport(&self) -> SurfaceTransport {
+        self.surface_transport
+    }
+
+    /// Whether [`Self::present_two_frame`] and [`Self::present_scroll`] can use
+    /// the two-frame `a=c` + `a=f` + `a=a` sequence. Only verified direct
+    /// Ghostty is eligible; tmux and other terminals keep the full path.
+    pub fn two_frame_supported(&self) -> bool {
+        matches!(self.placement, Placement::Direct) && self.frame_editing
+    }
+
+    /// True after a full frame has materialized both slots and before any
+    /// identity change, failure, reset, resize, or fallback.
+    pub fn two_frame_ready(&self) -> bool {
+        self.two_frame.is_some() && !self.force_full_frame
+    }
+
     pub fn probe_report(&self) -> ProbeReport {
         self.probe.clone()
     }
@@ -1731,6 +2030,7 @@ impl TerminalOwner {
                     // hidden. Re-establish the image and placement instead of
                     // editing a frame that may no longer exist.
                     self.force_full_frame = true;
+                    self.two_frame = None;
                 }
             }
             let (cols, rows) = terminal_size(self.output_fd)
@@ -1782,6 +2082,10 @@ impl TerminalOwner {
             self.config.max_raster_pixels,
         )?;
         self.geometry = geometry;
+        // A resize changes placement identity and may also invalidate the
+        // second frame's raster. Force the next full present to bootstrap.
+        self.two_frame = None;
+        self.pending_replies.clear();
         Ok(geometry)
     }
 
@@ -1928,7 +2232,21 @@ impl TerminalOwner {
     /// request use a full `a=T` transmit-and-place. Same-identity updates on a
     /// verified frame-editing renderer overwrite base frame 1 with `a=f` so the
     /// existing placement and pixels stay visible until the final chunk.
+    ///
+    /// This is the existing production path and never creates a second frame.
+    /// Calling it while an opt-in two-frame session is active forces a clean
+    /// full bootstrap on the next transmit.
     pub fn present(&mut self, png: &[u8]) -> Result<FrameStats, TerminalError> {
+        self.ensure_live()?;
+        if self.two_frame.take().is_some() {
+            self.frame_identity = None;
+            self.force_full_frame = true;
+        }
+        self.pending_replies.clear();
+        self.present_full(png)
+    }
+
+    fn present_full(&mut self, png: &[u8]) -> Result<FrameStats, TerminalError> {
         self.ensure_live()?;
         if !png.starts_with(PNG_SIGNATURE) {
             return Err(TerminalError::InvalidPng);
@@ -1940,10 +2258,130 @@ impl TerminalOwner {
                 limit: self.config.max_png_bytes,
             });
         }
-        let encoded = BASE64.encode(png);
-        if encoded.len() > self.config.max_encoded_bytes {
+        let raster = png_raster_size(png).unwrap_or(self.geometry.physical_size());
+        self.present_payload(png, png.len(), PayloadKind::Png, raster, false)
+    }
+
+    /// Transmit one straight RGB/RGBA surface as an exact-pixel full frame.
+    ///
+    /// Opaque surfaces use zlib RGB (`f=24,o=z`); surfaces the painter marked
+    /// transparent use zlib RGBA (`f=32,o=z`). The first zlib full frame asks
+    /// for a reply (`q=0`) inside the probe budget; a negative or missing
+    /// reply downgrades the session to the PNG fallback, which is also used
+    /// whenever compression fails or exceeds the encoded cap.
+    pub fn present_surface(&mut self, surface: Surface<'_>) -> Result<FrameStats, TerminalError> {
+        self.ensure_live()?;
+        if self.two_frame.take().is_some() {
+            self.frame_identity = None;
+            self.force_full_frame = true;
+        }
+        self.pending_replies.clear();
+        self.validate_surface(&surface)?;
+
+        if self.surface_transport == SurfaceTransport::Zlib {
+            match compress_surface(&surface) {
+                Ok(compressed) => {
+                    let payload = BASE64.encode(&compressed);
+                    if payload.len() <= self.config.max_encoded_bytes {
+                        let confirm = !self.zlib_confirmed
+                            && !self.zlib_trusted
+                            && matches!(self.placement, Placement::Direct);
+                        match self.present_payload(
+                            &compressed,
+                            surface.data.len(),
+                            PayloadKind::Zlib(surface.channels),
+                            (surface.width, surface.height),
+                            confirm,
+                        ) {
+                            Ok(stats) => {
+                                self.zlib_confirmed = true;
+                                return Ok(stats);
+                            }
+                            // The terminal did not accept the zlib handshake.
+                            // Drop the unconfirmed image and repaint with PNG.
+                            Err(TerminalError::Protocol(_)) => {
+                                self.surface_transport = SurfaceTransport::Png;
+                                self.frame_identity = None;
+                                self.force_full_frame = true;
+                                self.pending_replies.clear();
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Compression cannot fail for a validated surface in
+                    // practice, but the fallback keeps the frame exact.
+                    self.surface_transport = SurfaceTransport::Png;
+                }
+            }
+        }
+
+        let png = encode_surface_png(&surface)?;
+        if png.len() > self.config.max_png_bytes {
             return Err(TerminalError::FrameTooLarge {
                 png_bytes: png.len(),
+                encoded_bytes: 0,
+                limit: self.config.max_png_bytes,
+            });
+        }
+        self.present_payload(
+            &png,
+            png.len(),
+            PayloadKind::Png,
+            (surface.width, surface.height),
+            false,
+        )
+    }
+
+    /// Validate bounds and channel layout before any allocation or write.
+    fn validate_surface(&self, surface: &Surface<'_>) -> Result<(), TerminalError> {
+        let invalid = |detail: String| Err(TerminalError::InvalidSurface(detail));
+        if surface.width == 0 || surface.height == 0 {
+            return invalid(format!(
+                "empty surface {}x{}",
+                surface.width, surface.height
+            ));
+        }
+        if surface.width > u32::from(u16::MAX) || surface.height > u32::from(u16::MAX) {
+            return invalid(format!(
+                "surface {}x{} exceeds Kitty's u16 dimensions",
+                surface.width, surface.height
+            ));
+        }
+        let pixels = u64::from(surface.width) * u64::from(surface.height);
+        if pixels > u64::from(self.config.max_raster_pixels) {
+            return invalid(format!(
+                "surface {}x{} ({pixels} pixels) exceeds {} pixels",
+                surface.width, surface.height, self.config.max_raster_pixels
+            ));
+        }
+        let expected = pixels as usize * surface.channels.bytes_per_pixel();
+        if surface.data.len() != expected {
+            return invalid(format!(
+                "surface data is {} bytes, expected {expected} for {}x{} {:?}",
+                surface.data.len(),
+                surface.width,
+                surface.height,
+                surface.channels
+            ));
+        }
+        Ok(())
+    }
+
+    fn present_payload(
+        &mut self,
+        payload: &[u8],
+        source_bytes: usize,
+        kind: PayloadKind,
+        (raster_w, raster_h): (u32, u32),
+        confirm: bool,
+    ) -> Result<FrameStats, TerminalError> {
+        self.ensure_live()?;
+        let encoded = BASE64.encode(payload);
+        if encoded.len() > self.config.max_encoded_bytes {
+            return Err(TerminalError::FrameTooLarge {
+                png_bytes: source_bytes,
                 encoded_bytes: encoded.len(),
                 limit: self.config.max_encoded_bytes,
             });
@@ -1951,7 +2389,6 @@ impl TerminalOwner {
 
         let geometry = self.geometry;
         let grid_size = (geometry.cols(), geometry.content_rows());
-        let (raster_w, raster_h) = png_raster_size(png).unwrap_or(geometry.physical_size());
         let identity = FrameIdentity {
             cols: geometry.cols(),
             content_rows: geometry.content_rows(),
@@ -1960,9 +2397,13 @@ impl TerminalOwner {
         };
         let full_frame =
             !self.frame_editing || self.force_full_frame || self.frame_identity != Some(identity);
+        // Only a direct terminal can observe the reply. tmux never confirms.
+        let confirm = confirm && full_frame && matches!(self.placement, Placement::Direct);
+        let quiet = if confirm { 0 } else { 2 };
+        let format = kind.format_field(raster_w, raster_h);
 
         let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(self.config.chunk_bytes).collect();
-        let mut wire = Vec::with_capacity(encoded.len() + chunks.len() * 48 + 64);
+        let mut wire = Vec::with_capacity(encoded.len() + chunks.len() * 64 + 64);
         let mut grid = None;
         // A recovery full frame must abort any partially transferred edit
         // first. Otherwise Ghostty would consume the new a=T as another
@@ -1983,7 +2424,7 @@ impl TerminalOwner {
                         if index == 0 {
                             wire.extend_from_slice(
                                 format!(
-                                    "\x1b_Ga=T,f=100,i={},q=2,C=1,c={},r={},m={more};",
+                                    "\x1b_Ga=T,{format}i={},q={quiet},C=1,c={},r={},m={more};",
                                     self.image_id,
                                     geometry.cols(),
                                     geometry.content_rows()
@@ -1995,8 +2436,11 @@ impl TerminalOwner {
                         }
                     } else if index == 0 {
                         wire.extend_from_slice(
-                            format!("\x1b_Ga=f,f=100,i={},r=1,X=1,q=2,m={more};", self.image_id)
-                                .as_bytes(),
+                            format!(
+                                "\x1b_Ga=f,{format}i={},r=1,X=1,q={quiet},m={more};",
+                                self.image_id
+                            )
+                            .as_bytes(),
                         );
                     } else {
                         wire.extend_from_slice(format!("\x1b_Ga=f,m={more};").as_bytes());
@@ -2021,7 +2465,7 @@ impl TerminalOwner {
                         if index == 0 {
                             inner.extend_from_slice(
                                 format!(
-                                    "\x1b_Ga=T,f=100,i={},p=1,q=2,U=1,c={},r={},m={more};",
+                                    "\x1b_Ga=T,{format}i={},p=1,q={quiet},U=1,c={},r={},m={more};",
                                     self.image_id,
                                     geometry.cols(),
                                     geometry.content_rows()
@@ -2033,8 +2477,11 @@ impl TerminalOwner {
                         }
                     } else if index == 0 {
                         inner.extend_from_slice(
-                            format!("\x1b_Ga=f,f=100,i={},r=1,X=1,q=2,m={more};", self.image_id)
-                                .as_bytes(),
+                            format!(
+                                "\x1b_Ga=f,{format}i={},r=1,X=1,q={quiet},m={more};",
+                                self.image_id
+                            )
+                            .as_bytes(),
                         );
                     } else {
                         inner.extend_from_slice(format!("\x1b_Ga=f,m={more};").as_bytes());
@@ -2085,17 +2532,369 @@ impl TerminalOwner {
             }
             None => 0,
         };
+        if confirm
+            && let Err(err) = self.wait_owner_reply(
+                Instant::now() + self.config.probe_budget,
+                None,
+                "full frame",
+            )
+        {
+            self.frame_identity = None;
+            self.force_full_frame = true;
+            return Err(err);
+        }
         if full_frame {
             self.frame_identity = Some(identity);
         }
         self.force_full_frame = false;
         Ok(FrameStats {
-            png_bytes: png.len(),
+            png_bytes: source_bytes,
             encoded_bytes: encoded.len(),
             chunks: chunks.len(),
             wire_bytes: wire.len() + grid_bytes,
             full_frame,
+            transport: kind.frame_transport(),
         })
+    }
+
+    /// Opt-in full frame that also materializes the hidden second slot.
+    ///
+    /// The first call (or any call after a reset, identity change, resize, or
+    /// failure) forces a clean `a=T` transmit-and-place and then uploads the same
+    /// PNG as frame 2 with one `a=f,c=1` copy. Later same-identity calls update
+    /// only the visible frame, because the next [`Self::present_scroll`]
+    /// overwrites the hidden frame before selecting it.
+    ///
+    /// On an unsupported terminal or tmux this is exactly [`Self::present`].
+    pub fn present_two_frame(&mut self, png: &[u8]) -> Result<FrameStats, TerminalError> {
+        self.ensure_live()?;
+        self.pending_replies.clear();
+        if !self.two_frame_supported() {
+            self.two_frame = None;
+            return self.present_full(png);
+        }
+
+        let geometry = self.geometry;
+        let (raster_w, raster_h) = png_raster_size(png).unwrap_or(geometry.physical_size());
+        let identity = FrameIdentity {
+            cols: geometry.cols(),
+            content_rows: geometry.content_rows(),
+            raster_w,
+            raster_h,
+        };
+        if let Some(state) = self.two_frame {
+            if state.identity == identity && !self.force_full_frame && self.frame_editing {
+                return self.present_visible_edit(png, state.visible);
+            }
+        }
+
+        // Unknown frame numbering after a reset or a prior scroll: re-create the
+        // image and both slots from the same full payload.
+        self.two_frame = None;
+        self.frame_identity = None;
+        self.force_full_frame = true;
+        let mut stats = self.present_full(png)?;
+        let copy_wire = self.create_second_frame(png, identity)?;
+        self.two_frame = Some(TwoFrameState {
+            identity,
+            visible: 1,
+        });
+        stats.wire_bytes = stats.wire_bytes.saturating_add(copy_wire);
+        Ok(stats)
+    }
+
+    /// Apply one bounded two-frame scroll step.
+    ///
+    /// Eligibility is deliberately narrow: direct, verified frame-editing
+    /// Ghostty, a current two-frame identity, no forced recovery, and a strip
+    /// that exactly matches the newly exposed rectangle. The hidden frame is
+    /// composed from the visible frame, patched, and only then selected. The
+    /// selection is silent, so it is written after the patch reply and never
+    /// awaited.
+    pub fn present_scroll(
+        &mut self,
+        patch: ScrollPatch<'_>,
+    ) -> Result<ScrollOutcome, TerminalError> {
+        self.ensure_live()?;
+        if !self.two_frame_supported() || self.force_full_frame {
+            return Ok(ScrollOutcome::NeedsFullFrame);
+        }
+        let Some(state) = self.two_frame else {
+            return Ok(ScrollOutcome::NeedsFullFrame);
+        };
+        if state.identity.cols != self.geometry.cols()
+            || state.identity.content_rows != self.geometry.content_rows()
+        {
+            self.reset_two_frame_recovery();
+            return Ok(ScrollOutcome::NeedsFullFrame);
+        }
+
+        let hidden = if state.visible == 1 { 2 } else { 1 };
+        let prepared = match prepare_scroll_patch(
+            patch,
+            state.identity,
+            self.image_id,
+            hidden,
+            self.config.chunk_bytes,
+            self.config.max_png_bytes,
+            self.config.max_encoded_bytes,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.reset_two_frame_recovery();
+                return Err(err);
+            }
+        };
+
+        let visible = state.visible;
+        let width = state.identity.raster_w;
+        let height = state.identity.raster_h;
+        let rows = prepared.rows;
+        let delta = patch.delta_y;
+        let compose = if delta > 0 {
+            format!(
+                "\x1b_Ga=c,i={},r={visible},c={hidden},w={width},h={},X=0,Y={delta},x=0,y=0,C=1,q=0\x1b\\",
+                self.image_id,
+                height - rows
+            )
+        } else {
+            format!(
+                "\x1b_Ga=c,i={},r={visible},c={hidden},w={width},h={},X=0,Y=0,x=0,y={rows},C=1,q=0\x1b\\",
+                self.image_id,
+                height - rows
+            )
+        };
+        let deadline = Instant::now() + self.config.probe_budget;
+        if let Err(err) = write_fd(self.output_fd, compose.as_bytes()) {
+            self.reset_two_frame_recovery();
+            return Err(TerminalError::Io {
+                op: "two-frame compose write",
+                source: err,
+            });
+        }
+        if let Err(err) = self.wait_owner_reply(deadline, None, "two-frame compose") {
+            self.reset_two_frame_recovery();
+            return Err(err);
+        }
+
+        let patch_wire = prepared.wire;
+        if let Err(err) = write_fd(self.output_fd, &patch_wire) {
+            self.reset_two_frame_recovery();
+            return Err(TerminalError::Io {
+                op: "two-frame patch write",
+                source: err,
+            });
+        }
+        if let Err(err) =
+            self.wait_owner_reply(deadline, Some(u32::from(hidden)), "two-frame patch")
+        {
+            self.reset_two_frame_recovery();
+            return Err(err);
+        }
+
+        // Selection is silent by protocol. Never wait for or require a reply.
+        let select = format!("\x1b_Ga=a,i={},c={hidden}\x1b\\", self.image_id);
+        if let Err(err) = write_fd(self.output_fd, select.as_bytes()) {
+            self.reset_two_frame_recovery();
+            return Err(TerminalError::Io {
+                op: "two-frame select write",
+                source: err,
+            });
+        }
+        self.two_frame = Some(TwoFrameState {
+            identity: state.identity,
+            visible: hidden,
+        });
+        Ok(ScrollOutcome::Presented(FrameStats {
+            png_bytes: patch.strip_png.len(),
+            encoded_bytes: prepared.encoded_bytes,
+            chunks: prepared.chunks,
+            wire_bytes: compose.len() + patch_wire.len() + select.len(),
+            full_frame: false,
+            transport: prepared.transport,
+        }))
+    }
+
+    /// Replace the currently visible frame with a new full PNG, keeping the
+    /// stable placement and both slots. Only used while two-frame state is live.
+    fn present_visible_edit(&mut self, png: &[u8], frame: u8) -> Result<FrameStats, TerminalError> {
+        if !png.starts_with(PNG_SIGNATURE) {
+            return Err(TerminalError::InvalidPng);
+        }
+        if png.len() > self.config.max_png_bytes {
+            return Err(TerminalError::FrameTooLarge {
+                png_bytes: png.len(),
+                encoded_bytes: 0,
+                limit: self.config.max_png_bytes,
+            });
+        }
+        let encoded = BASE64.encode(png);
+        if encoded.len() > self.config.max_encoded_bytes {
+            return Err(TerminalError::FrameTooLarge {
+                png_bytes: png.len(),
+                encoded_bytes: encoded.len(),
+                limit: self.config.max_encoded_bytes,
+            });
+        }
+        let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(self.config.chunk_bytes).collect();
+        let mut wire = Vec::with_capacity(encoded.len() + chunks.len() * 48 + 64);
+        wire.extend_from_slice(SAVE_CURSOR);
+        wire.extend_from_slice(b"\x1b[H");
+        for (index, chunk) in chunks.iter().enumerate() {
+            let more = usize::from(index + 1 < chunks.len());
+            if index == 0 {
+                wire.extend_from_slice(
+                    format!(
+                        "\x1b_Ga=f,f=100,i={},r={frame},X=1,q=2,m={more};",
+                        self.image_id
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                wire.extend_from_slice(format!("\x1b_Ga=f,m={more};").as_bytes());
+            }
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\x1b\\");
+        }
+        wire.extend_from_slice(RESTORE_CURSOR);
+        if let Err(err) = write_fd(self.output_fd, &wire) {
+            self.reset_two_frame_recovery();
+            return Err(TerminalError::Io {
+                op: "two-frame visible frame write",
+                source: err,
+            });
+        }
+        Ok(FrameStats {
+            png_bytes: png.len(),
+            encoded_bytes: encoded.len(),
+            chunks: chunks.len(),
+            wire_bytes: wire.len(),
+            full_frame: false,
+            transport: FrameTransport::Png,
+        })
+    }
+
+    /// Upload `png` once as frame 2 under the existing image. This is the only
+    /// step that creates a second materialized frame; steady scrolls compose
+    /// into it and never re-place the image.
+    fn create_second_frame(
+        &mut self,
+        png: &[u8],
+        identity: FrameIdentity,
+    ) -> Result<usize, TerminalError> {
+        let encoded = BASE64.encode(png);
+        let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(self.config.chunk_bytes).collect();
+        let mut wire = Vec::with_capacity(encoded.len() + chunks.len() * 48 + 64);
+        wire.extend_from_slice(SAVE_CURSOR);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let more = usize::from(index + 1 < chunks.len());
+            if index == 0 {
+                wire.extend_from_slice(
+                    format!(
+                        "\x1b_Ga=f,f=100,i={},c=1,X=1,s={},v={},q=0,m={more};",
+                        self.image_id, identity.raster_w, identity.raster_h
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                wire.extend_from_slice(format!("\x1b_Ga=f,m={more};").as_bytes());
+            }
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\x1b\\");
+        }
+        wire.extend_from_slice(RESTORE_CURSOR);
+        let deadline = Instant::now() + self.config.probe_budget;
+        if let Err(err) = write_fd(self.output_fd, &wire) {
+            self.reset_two_frame_recovery();
+            return Err(TerminalError::Io {
+                op: "two-frame slot write",
+                source: err,
+            });
+        }
+        if let Err(err) = self.wait_owner_reply(deadline, Some(2), "two-frame frame copy") {
+            self.reset_two_frame_recovery();
+            return Err(err);
+        }
+        Ok(wire.len())
+    }
+
+    /// Wait for one owner-image reply while retaining every ordinary input byte
+    /// encountered. The whole update shares one bounded deadline.
+    fn wait_owner_reply(
+        &mut self,
+        deadline: Instant,
+        expected_frame: Option<u32>,
+        label: &'static str,
+    ) -> Result<(), TerminalError> {
+        let mut buffer = std::mem::take(&mut self.input_buffer);
+        let result = loop {
+            if let Some(reply) = self.pending_replies.pop_front() {
+                break match reply {
+                    KittyReply::Ok { frame } => {
+                        if expected_frame.is_some_and(|expected| frame != Some(expected)) {
+                            Err(TerminalError::Protocol(format!(
+                                "{label} replied for frame {frame:?}, expected {expected_frame:?}"
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    KittyReply::Negative(detail) => Err(TerminalError::Protocol(format!(
+                        "{label} rejected: {detail}"
+                    ))),
+                };
+            }
+            let (consumed, scan) = scan_bytes_for_image(&buffer, self.image_id);
+            if consumed > 0 {
+                buffer.drain(..consumed);
+            }
+            self.keys_pending.extend_from_slice(&scan.keys);
+            if !scan.kitty.is_empty() {
+                self.pending_replies.extend(scan.kitty);
+                continue;
+            }
+            if let Some(detail) = scan.unexpected {
+                break Err(TerminalError::Protocol(format!("{label} reply: {detail}")));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break Err(TerminalError::Protocol(format!("{label} reply timed out")));
+            }
+            match poll_readable(self.input_fd, deadline - now) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let mut chunk = [0u8; 512];
+                    match read_fd(self.input_fd, &mut chunk) {
+                        Ok(0) => break Err(TerminalError::InputClosed),
+                        Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        Err(err) => {
+                            break Err(TerminalError::Io {
+                                op: "two-frame reply read",
+                                source: err,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    break Err(TerminalError::Io {
+                        op: "two-frame reply poll",
+                        source: err,
+                    });
+                }
+            }
+        };
+        self.input_buffer = buffer;
+        result
+    }
+
+    /// Forget both slots and require a clean full transmit-and-place. A failed
+    /// compose/patch can leave frame content uncertain, so the image identity is
+    /// dropped as well.
+    fn reset_two_frame_recovery(&mut self) {
+        self.two_frame = None;
+        self.frame_identity = None;
+        self.force_full_frame = true;
+        self.pending_replies.clear();
     }
 
     /// Paint the last terminal row. Control characters are stripped and the text
@@ -2153,6 +2952,7 @@ impl TerminalOwner {
         }
         self.frame_identity = None;
         self.force_full_frame = true;
+        self.two_frame = None;
         self.tmux_grid_size = None;
         if sequence.is_empty() {
             return Ok(());
@@ -2232,6 +3032,209 @@ impl Drop for TerminalOwner {
     }
 }
 
+struct PreparedScrollPatch {
+    wire: Vec<u8>,
+    encoded_bytes: usize,
+    chunks: usize,
+    rows: u32,
+    transport: FrameTransport,
+}
+
+/// Decode the caller's strip PNG, validate it against the established raster,
+/// compress to zlib RGB/RGBA, and frame it as a bounded chunked `a=f` patch.
+fn prepare_scroll_patch(
+    patch: ScrollPatch<'_>,
+    identity: FrameIdentity,
+    image_id: u32,
+    frame: u8,
+    chunk_bytes: usize,
+    max_png_bytes: usize,
+    max_encoded_bytes: usize,
+) -> Result<PreparedScrollPatch, TerminalError> {
+    let width = identity.raster_w;
+    let height = identity.raster_h;
+    if patch.delta_y == 0 {
+        return Err(TerminalError::InvalidScrollPatch(
+            "delta_y must be non-zero".to_string(),
+        ));
+    }
+    let rows = patch.delta_y.unsigned_abs();
+    if rows >= height {
+        return Err(TerminalError::InvalidScrollPatch(format!(
+            "delta_y {} must be smaller than raster height {height}",
+            patch.delta_y
+        )));
+    }
+    let expected_dest = if patch.delta_y > 0 { height - rows } else { 0 };
+    if patch.dest_y != expected_dest {
+        return Err(TerminalError::InvalidScrollPatch(format!(
+            "dest_y {} does not match the exposed {} rows at {}",
+            patch.dest_y, rows, expected_dest
+        )));
+    }
+    if patch.strip_png.len() > max_png_bytes {
+        return Err(TerminalError::FrameTooLarge {
+            png_bytes: patch.strip_png.len(),
+            encoded_bytes: 0,
+            limit: max_png_bytes,
+        });
+    }
+    let (pixels, color) = decode_patch_png(patch.strip_png, width, rows)?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    {
+        use std::io::Write as _;
+        encoder.write_all(&pixels).map_err(|err| {
+            TerminalError::InvalidScrollPatch(format!("zlib encode failed: {err}"))
+        })?;
+    }
+    let compressed = encoder
+        .finish()
+        .map_err(|err| TerminalError::InvalidScrollPatch(format!("zlib encode failed: {err}")))?;
+    let payload = BASE64.encode(&compressed);
+    if payload.len() > max_encoded_bytes {
+        return Err(TerminalError::FrameTooLarge {
+            png_bytes: patch.strip_png.len(),
+            encoded_bytes: payload.len(),
+            limit: max_encoded_bytes,
+        });
+    }
+    let chunks: Vec<&[u8]> = payload.as_bytes().chunks(chunk_bytes).collect();
+    let mut wire = Vec::with_capacity(payload.len() + chunks.len() * 64);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let more = usize::from(index + 1 < chunks.len());
+        if index == 0 {
+            wire.extend_from_slice(
+                format!(
+                    "\x1b_Ga=f,f={},i={image_id},r={frame},x=0,y={},s={width},v={rows},o=z,X=1,q=0,m={more};",
+                    color.format_id(),
+                    patch.dest_y
+                )
+                .as_bytes(),
+            );
+        } else {
+            wire.extend_from_slice(format!("\x1b_Ga=f,m={more};").as_bytes());
+        }
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\x1b\\");
+    }
+    Ok(PreparedScrollPatch {
+        wire,
+        encoded_bytes: payload.len(),
+        chunks: chunks.len(),
+        rows,
+        transport: color.frame_transport(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatchColor {
+    Rgb,
+    Rgba,
+}
+
+impl PatchColor {
+    fn format_id(self) -> u8 {
+        match self {
+            Self::Rgb => 24,
+            Self::Rgba => 32,
+        }
+    }
+
+    fn frame_transport(self) -> FrameTransport {
+        match self {
+            Self::Rgb => FrameTransport::ZlibRgb,
+            Self::Rgba => FrameTransport::ZlibRgba,
+        }
+    }
+}
+
+/// Bounded PNG decode for a scroll strip. Returns straight RGB or RGBA bytes.
+fn decode_patch_png(
+    png: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> Result<(Vec<u8>, PatchColor), TerminalError> {
+    use std::io::Cursor;
+
+    let invalid = |detail: String| TerminalError::InvalidScrollPatch(detail);
+    let limits = png::Limits {
+        bytes: (expected_width as usize)
+            .saturating_mul(expected_height as usize)
+            .saturating_mul(4)
+            .saturating_add(1024),
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(png), limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| invalid(format!("strip PNG header: {err}")))?;
+    let info = reader.info();
+    if info.width != expected_width || info.height != expected_height {
+        return Err(invalid(format!(
+            "strip PNG is {}x{}, expected {expected_width}x{expected_height}",
+            info.width, info.height
+        )));
+    }
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(invalid(format!(
+            "strip PNG depth {:?}, expected 8-bit",
+            info.bit_depth
+        )));
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| invalid("strip PNG output size overflow".to_string()))?;
+    if size > expected_width as usize * expected_height as usize * 4 {
+        return Err(invalid(
+            "strip PNG expands beyond its rectangle".to_string(),
+        ));
+    }
+    let mut buffer = vec![0; size];
+    let output = reader
+        .next_frame(&mut buffer)
+        .map_err(|err| invalid(format!("strip PNG decode: {err}")))?;
+    let data = &buffer[..output.buffer_size()];
+    match output.color_type {
+        png::ColorType::Rgb => Ok((data.to_vec(), PatchColor::Rgb)),
+        png::ColorType::Rgba => {
+            if data.chunks_exact(4).any(|pixel| pixel[3] != 0xff) {
+                Ok((data.to_vec(), PatchColor::Rgba))
+            } else {
+                let mut rgb = Vec::with_capacity(data.len() / 4 * 3);
+                for pixel in data.chunks_exact(4) {
+                    rgb.extend_from_slice(&pixel[..3]);
+                }
+                Ok((rgb, PatchColor::Rgb))
+            }
+        }
+        png::ColorType::Grayscale => {
+            let mut rgb = Vec::with_capacity(data.len() * 3);
+            for value in data {
+                rgb.extend_from_slice(&[*value, *value, *value]);
+            }
+            Ok((rgb, PatchColor::Rgb))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgba = Vec::with_capacity(data.len() * 2);
+            for pixel in data.chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+            if rgba.chunks_exact(4).any(|pixel| pixel[3] != 0xff) {
+                Ok((rgba, PatchColor::Rgba))
+            } else {
+                let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+                for pixel in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&pixel[..3]);
+                }
+                Ok((rgb, PatchColor::Rgb))
+            }
+        }
+        other => Err(invalid(format!(
+            "unsupported strip PNG color type {other:?}"
+        ))),
+    }
+}
+
 fn sanitize_status(text: &str, cols: u16) -> String {
     let mut chars = text.chars().peekable();
     let mut output = String::new();
@@ -2300,7 +3303,7 @@ mod parser_tests {
                 height: 34
             })
         );
-        assert_eq!(scan.kitty, Some(KittyReply::Ok));
+        assert_eq!(scan.kitty, vec![KittyReply::Ok { frame: None }]);
         assert_eq!(scan.keys, b"j");
     }
 
@@ -2310,7 +3313,7 @@ mod parser_tests {
         let (consumed, scan) = scan_bytes(bytes);
         assert_eq!(consumed, 12);
         assert!(scan.incomplete);
-        assert_eq!(scan.kitty, Some(KittyReply::Ok));
+        assert_eq!(scan.kitty, vec![KittyReply::Ok { frame: None }]);
     }
 
     #[test]
@@ -2522,6 +3525,54 @@ mod parser_tests {
         ]);
         assert_eq!(versioned.graphics, GraphicsHint::Ghostty);
         assert!(versioned.frame_editing_supported());
+    }
+
+    #[test]
+    fn zlib_transport_needs_verified_direct_kitty_or_ghostty() {
+        let env = |pairs: &[(&str, &str)]| {
+            EnvironmentHint::detect_from(|key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+        let kitty = env(&[("TERM", "xterm-kitty"), ("KITTY_WINDOW_ID", "1")]);
+        assert_eq!(
+            default_surface_transport(&kitty, None, false),
+            SurfaceTransport::Zlib
+        );
+
+        let ghostty = env(&[
+            ("TERM", "xterm-ghostty"),
+            ("TERM_PROGRAM", "ghostty"),
+            ("TERM_PROGRAM_VERSION", "1.4.0"),
+        ]);
+        assert_eq!(
+            default_surface_transport(&ghostty, None, true),
+            SurfaceTransport::Zlib
+        );
+        // A Ghostty identity without the verified frame-edit path keeps PNG.
+        assert_eq!(
+            default_surface_transport(&ghostty, None, false),
+            SurfaceTransport::Png
+        );
+
+        let plain = env(&[("TERM", "xterm-256color")]);
+        assert_eq!(
+            default_surface_transport(&plain, None, false),
+            SurfaceTransport::Png
+        );
+
+        let probed = TerminalIdentity {
+            name: "kitty".to_string(),
+            version_text: "0.40.0".to_string(),
+            version: Some((0, 40)),
+        };
+        assert_eq!(
+            default_surface_transport(&plain, Some(&probed), false),
+            SurfaceTransport::Zlib
+        );
     }
 
     #[test]

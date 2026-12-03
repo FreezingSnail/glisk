@@ -13,12 +13,70 @@
 //!
 //! Integration note: this module is not wired into `src/main.rs` yet. See
 //! `docs/viewport.md` for the exact calls the wiring bead adds.
+//!
+//! # Incremental scroll strips
+//!
+//! [`Viewport::paint_scroll_strip`] records the full-viewport vector scene at
+//! the new scroll position and replays it into a strip-sized raster, so the
+//! strip's pixels are bit-identical to that rectangle of a fresh full frame.
+//! Reconstructing a whole frame from *shifted previous pixels* plus the strip
+//! additionally requires the rasterizer to be invariant under an integer
+//! translation of the framebuffer. The Vello CPU backend used here is not for
+//! arbitrary content: glyph coverage, gradients, and effects can change by one
+//! 8-bit level when the same drawing command is rasterized at a different
+//! absolute y (measured on macOS at 1x/1.5x/2x). `tests/renderer_translation.rs`
+//! isolates the primitive behavior.
+//!
+//! The drift is inside Vello's paint sampling, not in this module's crop or
+//! transform: a bare `vello_cpu` rect filled with the fixture's fractional
+//! `linear-gradient(160deg, ...)` and translated by an integer likewise differs
+//! by one level (`tests/renderer_translation.rs`). Re-expressing the gradient to
+//! sample directly in device space and switching to `RenderMode::OptimizeQuality`
+//! both leave a residual.
+//!
+//! The strip path therefore uses the vendored opt-in signed scene origin
+//! (`VelloCpuScenePainter::with_scene_size` plus `finish_with_scene_origin`):
+//! the full-viewport scene is recorded once at the new scroll position and the
+//! strip is a bounded crop that samples scene rows directly. Sampling stays in
+//! scene coordinates for every origin, including sub-tile and fractional-scale
+//! origins, so the strip is the same pixels as the matching rows of
+//! [`Viewport::paint`].
+//!
+//! The canonical crop only makes the *strip* exact. Reusing retained pixels
+//! additionally requires every visible document row to keep its pixels when the
+//! document scrolls. Resolved-style eligibility rejects content measured unsafe
+//! in `glisk-2hp.19.10`: filters and backdrop filters, gradients, box shadows,
+//! non-solid root/body viewport backgrounds, viewport-attached/fixed/sticky
+//! content, fixed-height text that can paint overflow, and every painted text
+//! node (glyph coverage moves by one level with absolute position), pending
+//! resources, and animation. Clipping, images, SVG, curves, transforms, and
+//! partial alpha are limited to tile-aligned scroll pairs; off-grid retained rows
+//! fall back with [`StripFallback::UnprovenSampling`]. Only flat axis-aligned
+//! solid fills and borders stay eligible at arbitrary origins. Ineligible
+//! documents keep the full-frame oracle.
+//!
+//! A canonical document-coordinate tile store was prototyped as the remaining
+//! principled option: render each fixed-height tile at `tile_top` and composite
+//! the viewport from cached tile rows. It can make strip reconstruction exact
+//! relative to a tile-composited frame with bounded tile memory, but it is not a
+//! drop-in fit here. Rendering a tile at its own origin culls content above the
+//! tile, so a box-shadow or filter that bleeds across a boundary is lost (a
+//! simple 64px-tile fixture lost 6,237 pixels below the boundary). Padding every
+//! tile with enough context to cover arbitrary CSS effects is unbounded, grows
+//! the raster past the strip, and shifts the absolute origin, which produced 402
+//! one-level differences from the current direct frame in the 1x graphics
+//! fixture. Adopting it would also redefine the full-frame oracle globally and
+//! require an effect-aware padding/eligibility policy, so it belongs to a larger
+//! architectural decision rather than this strip bead.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
+use anyrender::PaintScene;
 use anyrender_vello_cpu::VelloCpuScenePainter;
 use blitz_dom::{BaseDocument, NodeId};
 use blitz_traits::shell::{ColorScheme, Viewport as BlitzViewport};
+use vello_cpu::{Pixels, peniko::ImageAlphaType};
 
 /// Smallest physical raster edge accepted for painting.
 pub const MIN_RASTER_EDGE: u32 = 2;
@@ -213,6 +271,181 @@ pub struct Frame {
     pub scale: f64,
     /// CSS scroll offset painted into this frame.
     pub scroll_y: f64,
+    /// Document revision this frame was painted from. A strip request against a
+    /// frame from another revision must fall back to a full paint.
+    pub revision: u64,
+    /// Identity of the document the frame was painted from.
+    pub document_id: usize,
+    /// Opaque stamp of the resolved layout and loaded image data. Two frames of
+    /// the same revision with different stamps saw different content.
+    pub content_stamp: u64,
+}
+
+/// One full-viewport frame as straight RGB or RGBA planes.
+///
+/// This is the exact-pixel transport input: the same pixels that
+/// [`Frame::png`] encodes, without paying PNG encode in the common path. The
+/// caller chooses zlib RGB/RGBA or encodes the PNG fallback.
+#[derive(Clone, Debug)]
+pub struct SurfaceFrame {
+    /// Straight, un-premultiplied 3 or 4 channel pixels, row-major.
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// 3 for opaque RGB8, 4 for straight RGBA8.
+    pub channels: u8,
+    /// Physical pixels in the raster.
+    pub pixels: u64,
+    pub scale: f64,
+    /// CSS scroll offset painted into this frame.
+    pub scroll_y: f64,
+    pub revision: u64,
+    pub document_id: usize,
+    pub content_stamp: u64,
+}
+
+impl SurfaceFrame {
+    /// Encode the same pixels as a PNG for diagnostics and the fallback path.
+    pub fn png(&self) -> Result<Vec<u8>, PaintError> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+            encoder.set_color(if self.channels == 3 {
+                png::ColorType::Rgb
+            } else {
+                png::ColorType::Rgba
+            });
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|err| PaintError::Encode(format!("{err:?}")))?;
+            writer
+                .write_image_data(&self.data)
+                .map_err(|err| PaintError::Encode(format!("{err:?}")))?;
+        }
+        Ok(out)
+    }
+}
+
+/// Paint result: one straight-pixel surface or an explicit skip.
+#[derive(Debug)]
+pub enum SurfaceOutcome {
+    Surface(SurfaceFrame),
+    Skipped(SkipReason),
+}
+
+/// The newly exposed rows produced by [`Viewport::paint_scroll_strip`].
+#[derive(Clone, Debug)]
+pub struct StripFrame {
+    /// Encoded strip, exactly the destination rectangle of new content.
+    pub png: Vec<u8>,
+    /// Physical strip width (equal to the viewport raster width).
+    pub width: u32,
+    /// Physical strip height.
+    pub height: u32,
+    /// Physical pixel count of the strip raster.
+    pub pixels: u64,
+    /// Physical destination x of the strip, always 0.
+    pub dest_x: u32,
+    /// Physical destination y of the strip (top when scrolling up, bottom when
+    /// scrolling down).
+    pub dest_y: u32,
+    /// Signed physical shift of retained content: positive when content moved
+    /// toward the top (the caller scrolled down). Retained rows are copied from
+    /// `src_y = dest_y + delta_y`.
+    pub delta_y: i32,
+    pub scale: f64,
+    /// CSS scroll offset painted into the strip.
+    pub scroll_y: f64,
+    pub revision: u64,
+}
+
+/// Why the strip path declined to produce a strip. The caller must paint a full
+/// frame instead; the viewport state is unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StripFallback {
+    /// Geometry or document state prevents painting at all.
+    Skipped(SkipReason),
+    /// The supplied frame was painted at another size or scale.
+    GeometryChanged,
+    /// The document was mutated, resized, animated, or relaid out since the
+    /// supplied frame.
+    ContentChanged,
+    /// CSS animations, transitions, canvases, or scroll animations are active.
+    Animating,
+    /// Critical resources (stylesheets) are still loading.
+    PendingResources,
+    /// Resolved style pins content to the viewport, so retained pixels would not
+    /// describe the new frame.
+    ViewportPinned {
+        node: NodeId,
+        property: &'static str,
+    },
+    /// Resolved style uses content whose retained pixels are not proven safe.
+    ///
+    /// The full frame stays the oracle: gradients, filters, shadows, and
+    /// unproven paint overflow all keep the document on [`Viewport::paint`].
+    UnprovenContent {
+        node: NodeId,
+        property: &'static str,
+    },
+    /// The document paints text, clipping, images, curves, or other sampled
+    /// content and the scroll moved off the renderer's 4-row tile grid.
+    ///
+    /// A legacy full frame can change glyph and edge coverage by one level when
+    /// the tile phase changes. The canonical scene crop fixes the strip, but
+    /// retained rows were rasterized at the previous phase, so only tile-aligned
+    /// scroll pairs are proven exact.
+    UnprovenSampling { previous_y: f64, target_y: f64 },
+    /// The physical shift is not a whole number of pixels.
+    NonIntegralShift { delta: f64 },
+    /// The scroll position did not move by a whole physical pixel.
+    ZeroShift,
+    /// The shift is at least one full viewport height.
+    ShiftTooLarge { delta: i64, height: u32 },
+}
+
+impl std::fmt::Display for StripFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Skipped(reason) => reason.fmt(f),
+            Self::GeometryChanged => f.write_str("frame geometry or scale changed"),
+            Self::ContentChanged => f.write_str("document content changed since the frame"),
+            Self::Animating => f.write_str("animations are active"),
+            Self::PendingResources => f.write_str("critical resources are pending"),
+            Self::ViewportPinned { node, property } => write!(
+                f,
+                "node {node:?} is pinned to the viewport by resolved {property}"
+            ),
+            Self::UnprovenContent { node, property } => write!(
+                f,
+                "node {node:?} has {property} content whose retained pixels are not proven safe"
+            ),
+            Self::UnprovenSampling {
+                previous_y,
+                target_y,
+            } => write!(
+                f,
+                "physical scroll {previous_y} -> {target_y} is off the 4-row sampling grid"
+            ),
+            Self::NonIntegralShift { delta } => {
+                write!(f, "physical shift {delta} is not a whole pixel")
+            }
+            Self::ZeroShift => f.write_str("scroll position did not shift a whole pixel"),
+            Self::ShiftTooLarge { delta, height } => {
+                write!(f, "physical shift {delta} spans the {height}px viewport")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StripFallback {}
+
+/// Result of [`Viewport::paint_scroll_strip`].
+#[derive(Debug)]
+pub enum StripOutcome {
+    Strip(StripFrame),
+    Fallback(StripFallback),
 }
 
 /// Why a paint was skipped instead of allocating a raster.
@@ -250,6 +483,8 @@ pub enum PaintError {
     PngBudget { limit: usize, observed: usize },
     /// The PNG encoder failed.
     Encode(String),
+    /// The opt-in scene-origin crop rejected the bounded target.
+    SceneOrigin(String),
 }
 
 impl std::fmt::Display for PaintError {
@@ -260,6 +495,7 @@ impl std::fmt::Display for PaintError {
                 "encoded frame is {observed} bytes, above the {limit}-byte cap"
             ),
             Self::Encode(detail) => write!(f, "PNG encode failed: {detail}"),
+            Self::SceneOrigin(detail) => write!(f, "scene-origin crop failed: {detail}"),
         }
     }
 }
@@ -367,6 +603,9 @@ pub struct Viewport {
     pending_anchor: Option<Anchor>,
     scroll_y: f64,
     limits: ViewportLimits,
+    /// Monotonic stamp for anything that can change what a frame would paint
+    /// without a scroll: mutations, resizes, animation clock advances.
+    revision: u64,
 }
 
 impl Viewport {
@@ -384,6 +623,7 @@ impl Viewport {
             problem: None,
             pending_anchor: None,
             limits: ViewportLimits::default(),
+            revision: 0,
         };
         match ViewGeometry::new(width, height, scale, &viewport.limits) {
             Ok(geometry) => {
@@ -409,12 +649,22 @@ impl Viewport {
     /// Mutable access for the pager's DOM actions (focus, disclosures, links).
     /// Reflow state is retained; call [`Viewport::resize`] after a mutation
     /// that changes layout, or let the next paint resolve it.
+    ///
+    /// Every mutation bumps the frame revision, which is what makes incremental
+    /// scroll strips fall back to a full paint after a DOM change.
     pub fn document_mut(&mut self) -> &mut BaseDocument {
+        self.revision = self.revision.wrapping_add(1);
         &mut self.document
     }
 
     pub fn advance_animation(&mut self, elapsed: Duration) {
         self.animation_time += elapsed;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Monotonic revision of the document and viewport state.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn resolve(&mut self) {
@@ -511,12 +761,14 @@ impl Viewport {
         let geometry = match ViewGeometry::new(width, height, scale, &self.limits) {
             Ok(geometry) => geometry,
             Err(problem) => {
+                self.revision = self.revision.wrapping_add(1);
                 self.pending_anchor = anchor;
                 self.geometry = None;
                 self.problem = Some(problem.clone());
                 return ResizeOutcome::Skipped(problem);
             }
         };
+        self.revision = self.revision.wrapping_add(1);
         self.geometry = Some(geometry);
         self.problem = None;
         self.pending_anchor = None;
@@ -670,7 +922,6 @@ impl Viewport {
         self.resolve();
         self.set_scroll(self.scroll_y.clamp(0.0, self.max_scroll_for(geometry)));
 
-        let (width, height) = geometry.physical_size();
         let mut painter = VelloCpuScenePainter::new(width as u16, height as u16);
         blitz_paint::paint_scene(
             &mut painter,
@@ -698,7 +949,456 @@ impl Viewport {
             pixels: u64::from(width) * u64::from(height),
             scale: geometry.scale,
             scroll_y: self.scroll_y,
+            revision: self.revision,
+            document_id: self.document.id(),
+            content_stamp: self.content_stamp(),
         }))
+    }
+
+    /// Paint the current viewport as straight RGB/RGBA without encoding PNG.
+    ///
+    /// The raster, scroll clamping, and resolved scene are identical to
+    /// [`Viewport::paint`]; only the final pixel extraction differs. Opaque
+    /// frames return three channels, transparent frames four.
+    pub fn paint_surface(&mut self) -> Result<SurfaceOutcome, PaintError> {
+        let Some(geometry) = self.geometry else {
+            return Ok(SurfaceOutcome::Skipped(
+                self.problem
+                    .clone()
+                    .map(SkipReason::Geometry)
+                    .unwrap_or(SkipReason::NoGeometry),
+            ));
+        };
+        let (width, height) = geometry.physical_size();
+        let geometry = match ViewGeometry::new(width, height, geometry.scale, &self.limits) {
+            Ok(geometry) => geometry,
+            Err(problem) => {
+                return Ok(SurfaceOutcome::Skipped(SkipReason::Geometry(problem)));
+            }
+        };
+        if self.document.try_root_element().is_none() {
+            return Ok(SurfaceOutcome::Skipped(SkipReason::EmptyDocument));
+        }
+
+        self.resolve();
+        self.set_scroll(self.scroll_y.clamp(0.0, self.max_scroll_for(geometry)));
+
+        let mut painter = VelloCpuScenePainter::new(width as u16, height as u16);
+        blitz_paint::paint_scene(
+            &mut painter,
+            &mut self.document,
+            geometry.scale,
+            width,
+            height,
+            0,
+            0,
+        );
+        let (data, channels) = match painter.finish().try_take_rgb8(ImageAlphaType::Alpha) {
+            Pixels::Rgb8(data) => (data, 3),
+            Pixels::Rgba8(data) => (data, 4),
+        };
+        Ok(SurfaceOutcome::Surface(SurfaceFrame {
+            data,
+            width,
+            height,
+            channels,
+            pixels: u64::from(width) * u64::from(height),
+            scale: geometry.scale,
+            scroll_y: self.scroll_y,
+            revision: self.revision,
+            document_id: self.document.id(),
+            content_stamp: self.content_stamp(),
+        }))
+    }
+
+    /// Paint only the rows a scroll of at most one viewport exposes.
+    ///
+    /// `previous` is the full [`Frame`] painted before the current scroll
+    /// position was established. When the request is eligible the result is a
+    /// strip-sized PNG and its physical destination rectangle; the caller copies
+    /// the retained rows of `previous` and pastes the strip. When it is not, the
+    /// caller must paint a full frame with [`Viewport::paint`].
+    ///
+    /// The scene is recorded once at full viewport size and cropped with the
+    /// vendored signed scene origin, so strip rows are byte-identical to the
+    /// same rows of a fresh full frame for any physical origin. Retained pixels
+    /// are the hard part: [`StripFallback`] keeps the full-frame oracle for
+    /// content whose pixels were measured to move with the scroll position.
+    ///
+    /// The strip is recorded as a full-viewport vector scene at the new scroll
+    /// position and replayed into a strip-sized raster, so fixed/sticky rules,
+    /// backgrounds, clipping, and effects keep their full-viewport semantics.
+    /// Eligibility rejects anything whose retained pixels would be wrong.
+    pub fn paint_scroll_strip(&mut self, previous: &Frame) -> Result<StripOutcome, PaintError> {
+        let Some(geometry) = self.geometry else {
+            return Ok(StripOutcome::Fallback(StripFallback::Skipped(
+                self.problem
+                    .clone()
+                    .map(SkipReason::Geometry)
+                    .unwrap_or(SkipReason::NoGeometry),
+            )));
+        };
+        let (width, height) = geometry.physical_size();
+        let geometry = match ViewGeometry::new(width, height, geometry.scale, &self.limits) {
+            Ok(geometry) => geometry,
+            Err(problem) => {
+                return Ok(StripOutcome::Fallback(StripFallback::Skipped(
+                    SkipReason::Geometry(problem),
+                )));
+            }
+        };
+        if self.document.try_root_element().is_none() {
+            return Ok(StripOutcome::Fallback(StripFallback::Skipped(
+                SkipReason::EmptyDocument,
+            )));
+        }
+        if previous.width != width || previous.height != height || previous.scale != geometry.scale
+        {
+            return Ok(StripOutcome::Fallback(StripFallback::GeometryChanged));
+        }
+
+        self.resolve();
+        self.set_scroll(self.scroll_y.clamp(0.0, self.max_scroll_for(geometry)));
+
+        if previous.revision != self.revision
+            || previous.document_id != self.document.id()
+            || previous.content_stamp != self.content_stamp()
+        {
+            return Ok(StripOutcome::Fallback(StripFallback::ContentChanged));
+        }
+        if self.document.has_pending_critical_resources() {
+            return Ok(StripOutcome::Fallback(StripFallback::PendingResources));
+        }
+        if self.is_animating() {
+            return Ok(StripOutcome::Fallback(StripFallback::Animating));
+        }
+        let delta = (self.scroll_y - previous.scroll_y) * geometry.scale;
+        if !delta.is_finite() || (delta - delta.round()).abs() > 1e-6 {
+            return Ok(StripOutcome::Fallback(StripFallback::NonIntegralShift {
+                delta,
+            }));
+        }
+        let delta = delta.round() as i64;
+        if delta == 0 {
+            return Ok(StripOutcome::Fallback(StripFallback::ZeroShift));
+        }
+        if delta.unsigned_abs() >= u64::from(height) {
+            return Ok(StripOutcome::Fallback(StripFallback::ShiftTooLarge {
+                delta,
+                height,
+            }));
+        }
+
+        if let Some(unsafe_content) = self.unsafe_reuse_content() {
+            return Ok(StripOutcome::Fallback(unsafe_content));
+        }
+
+        let previous_y = previous.scroll_y * geometry.scale;
+        let target_y = self.scroll_y * geometry.scale;
+        if self.requires_tile_alignment() && delta.rem_euclid(4) != 0 {
+            return Ok(StripOutcome::Fallback(StripFallback::UnprovenSampling {
+                previous_y,
+                target_y,
+            }));
+        }
+
+        // Bounded raster: the strip is exactly the newly exposed rows, so the
+        // allocation never exceeds the full frame it replaces.
+        let strip_height = delta.unsigned_abs() as u32;
+        let strip_top = if delta > 0 { height - strip_height } else { 0 };
+
+        let mut scene = anyrender::Scene::new();
+        blitz_paint::paint_scene(
+            &mut scene,
+            &mut self.document,
+            geometry.scale,
+            width,
+            height,
+            0,
+            0,
+        );
+        // The recorded scene is in full-viewport physical pixels at the new
+        // scroll position. Crop the newly exposed rows with a signed scene
+        // origin instead of translating the commands: paint sampling stays in
+        // scene coordinates, so the strip equals those rows of a fresh full
+        // frame for every origin, including sub-tile and fractional scales.
+        let mut painter = VelloCpuScenePainter::with_scene_size(
+            width as u16,
+            height as u16,
+            width as u16,
+            strip_height as u16,
+        )
+        .map_err(|err| PaintError::SceneOrigin(format!("{err:?}")))?;
+        // The scene is already in physical device space, so replay with an
+        // identity transform. The `Default` value is `kurbo::Affine::IDENTITY`;
+        // the concrete type comes from `append_scene`.
+        painter.append_scene(scene, Default::default());
+        let png = painter
+            .finish_with_scene_origin((0, strip_top as i32))
+            .map_err(|err| PaintError::SceneOrigin(format!("{err:?}")))?
+            .into_png()
+            .map_err(|err| PaintError::Encode(format!("{err:?}")))?;
+        if png.len() > self.limits.max_png_bytes {
+            return Err(PaintError::PngBudget {
+                limit: self.limits.max_png_bytes,
+                observed: png.len(),
+            });
+        }
+        Ok(StripOutcome::Strip(StripFrame {
+            png,
+            width,
+            height: strip_height,
+            pixels: u64::from(width) * u64::from(strip_height),
+            dest_x: 0,
+            dest_y: strip_top,
+            delta_y: delta as i32,
+            scale: geometry.scale,
+            scroll_y: self.scroll_y,
+            revision: self.revision,
+        }))
+    }
+
+    /// Opaque stamp over resolved layout, nested scroll offsets, and image data.
+    ///
+    /// The revision catches mutations made through this API; the stamp
+    /// additionally catches layout or image changes that arrive during
+    /// `resolve` (async image/font loads, scroll-driven reflow).
+    fn content_stamp(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let tree = self.document.tree();
+        tree.len().hash(&mut hasher);
+        for (id, node) in tree.iter() {
+            id.as_u64().hash(&mut hasher);
+            node.flags.is_in_document().hash(&mut hasher);
+            // Only element-like nodes participate in layout; text and comment
+            // nodes have no `layout_data`.
+            if node.element_data().is_some() {
+                let layout = node.final_layout();
+                layout.size.width.to_bits().hash(&mut hasher);
+                layout.size.height.to_bits().hash(&mut hasher);
+                let position = node.absolute_position(0.0, 0.0);
+                position.x.to_bits().hash(&mut hasher);
+                position.y.to_bits().hash(&mut hasher);
+                let scroll = node.scroll_offset();
+                scroll.x.to_bits().hash(&mut hasher);
+                scroll.y.to_bits().hash(&mut hasher);
+            }
+            if let Some(image) = node.element_data().and_then(|el| el.raster_image_data()) {
+                image.width.hash(&mut hasher);
+                image.height.hash(&mut hasher);
+                image.data.id().hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Resolved styles whose retained pixels are not proven safe to reuse.
+    ///
+    /// Querying the resolved style (not the stylesheet text) means `@media`,
+    /// cascade winners, and `!important` are already applied. Style changes
+    /// require [`Viewport::document_mut`], which bumps the revision, so the
+    /// cache cannot go stale within a revision.
+    ///
+    /// Every rule here is a conservative full-frame fallback from the
+    /// `glisk-2hp.19.10` matrix. The checks are content-based, not scroll-based,
+    /// so a document is either eligible for its whole session or never.
+    fn unsafe_reuse_content(&mut self) -> Option<StripFallback> {
+        let nodes: Vec<(NodeId, bool, bool)> = self
+            .document
+            .tree()
+            .iter()
+            .filter(|(_, node)| {
+                node.flags.is_in_document()
+                    && node.element_data().is_some()
+                    && node.primary_styles().is_some()
+            })
+            .map(|(id, node)| {
+                let tag = node
+                    .element_data()
+                    .map(|element| element.name.local.as_ref())
+                    .unwrap_or_default();
+                (
+                    id,
+                    matches!(tag, "html" | "body"),
+                    !node
+                        .primary_styles()
+                        .is_some_and(|styles| styles.get_position().height.is_auto()),
+                )
+            })
+            .collect();
+        for (id, viewport_root, fixed_height) in nodes {
+            let position = self.document.resolved_style_value(id, "position");
+            if position == "fixed" || position == "sticky" {
+                return Some(StripFallback::ViewportPinned {
+                    node: id,
+                    property: "position",
+                });
+            }
+            let attachment = self
+                .document
+                .resolved_style_value(id, "background-attachment");
+            if attachment.contains("fixed") {
+                return Some(StripFallback::ViewportPinned {
+                    node: id,
+                    property: "background-attachment",
+                });
+            }
+            for property in ["filter", "backdrop-filter"] {
+                let value = self.document.resolved_style_value(id, property);
+                if is_present(&value) {
+                    return Some(StripFallback::UnprovenContent { node: id, property });
+                }
+            }
+            let mask = self.document.resolved_style_value(id, "mask-image");
+            if is_present(&mask) {
+                return Some(StripFallback::UnprovenContent {
+                    node: id,
+                    property: "mask-image",
+                });
+            }
+            let background = self.document.resolved_style_value(id, "background-image");
+            // The root/body background paints viewport-attached; anything other
+            // than a solid color is target-row content. Gradients are unproven
+            // anywhere because their sampling is not expressed in device space.
+            if viewport_root && is_present(&background) {
+                return Some(StripFallback::UnprovenContent {
+                    node: id,
+                    property: "viewport background",
+                });
+            }
+            if background.contains("gradient") {
+                return Some(StripFallback::UnprovenContent {
+                    node: id,
+                    property: "gradient background",
+                });
+            }
+            let shadow = self.document.resolved_style_value(id, "box-shadow");
+            if is_present(&shadow) {
+                return Some(StripFallback::UnprovenContent {
+                    node: id,
+                    property: "box-shadow",
+                });
+            }
+            // A fixed-height box with visible overflow can paint a wrapped line
+            // outside its box. Blitz culls by the box/scrollable overflow, so the
+            // same document row can change when the box crosses the edge.
+            if fixed_height && self.paints_text(id) {
+                let overflow = self.document.resolved_style_value(id, "overflow");
+                if overflow.is_empty() || overflow.contains("visible") {
+                    return Some(StripFallback::UnprovenContent {
+                        node: id,
+                        property: "paint overflow",
+                    });
+                }
+            }
+        }
+        // Glyph coverage can move by one level when the same text is painted at a
+        // different absolute position. The canonical crop cannot fix retained
+        // rows that were rasterized by the previous full frame, so any painted
+        // text keeps the full-frame oracle. Style gates above win so callers get
+        // the most specific reason.
+        if let Some(id) = self.painted_text_node() {
+            return Some(StripFallback::UnprovenContent {
+                node: id,
+                property: "text",
+            });
+        }
+        None
+    }
+
+    /// First non-whitespace text node that is actually rendered.
+    fn painted_text_node(&self) -> Option<NodeId> {
+        for (id, node) in self.document.tree().iter() {
+            if !node.flags.is_in_document()
+                || !node
+                    .text_data()
+                    .is_some_and(|text| !text.content.trim().is_empty())
+            {
+                continue;
+            }
+            let tag = node
+                .parent
+                .and_then(|parent| self.document.get_node(parent))
+                .and_then(|parent| parent.element_data())
+                .map(|element| element.name.local.as_ref())
+                .unwrap_or_default();
+            if !matches!(
+                tag,
+                "style" | "script" | "title" | "head" | "noscript" | "template"
+            ) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn paints_text(&self, id: NodeId) -> bool {
+        let Some(node) = self.document.get_node(id) else {
+            return false;
+        };
+        node.children.iter().any(|child| {
+            self.document.get_node(*child).is_some_and(|node| {
+                node.text_data()
+                    .is_some_and(|text| !text.content.trim().is_empty())
+                    || self.paints_text(*child)
+            })
+        })
+    }
+
+    /// Whether retained rows are only proven exact on the 4-row tile grid.
+    ///
+    /// `glisk-2hp.19.10` measured exact same-row pixels at tile-aligned scrolls
+    /// for text, images, clipping, and solid backgrounds, and one-level drift
+    /// off the grid. A document that paints only flat axis-aligned solid fills
+    /// and borders is translation invariant and stays eligible at any origin.
+    fn requires_tile_alignment(&self) -> bool {
+        for (_, node) in self.document.tree().iter() {
+            if !node.flags.is_in_document() {
+                continue;
+            }
+            let Some(element) = node.element_data() else {
+                continue;
+            };
+            // Undisplayed/styleless nodes cannot paint; querying their resolved
+            // style would build a style context outside layout and panic.
+            if node.primary_styles().is_none() {
+                continue;
+            }
+            if matches!(
+                element.name.local.as_ref(),
+                "svg"
+                    | "img"
+                    | "canvas"
+                    | "video"
+                    | "iframe"
+                    | "object"
+                    | "embed"
+                    | "picture"
+                    | "foreignObject"
+            ) {
+                return true;
+            }
+            let id = node.id;
+            if is_present(&self.document.resolved_style_value(id, "background-image")) {
+                return true;
+            }
+            let overflow = self.document.resolved_style_value(id, "overflow");
+            if !overflow.is_empty() && !overflow.contains("visible") {
+                return true;
+            }
+            if is_present(&self.document.resolved_style_value(id, "transform")) {
+                return true;
+            }
+            let opacity = self.document.resolved_style_value(id, "opacity");
+            if !opacity.is_empty() && opacity != "1" {
+                return true;
+            }
+            let radius = self.document.resolved_style_value(id, "border-radius");
+            if has_nonzero_length(&radius) {
+                return true;
+            }
+        }
+        false
     }
 
     fn apply_geometry(&mut self, geometry: ViewGeometry) {
@@ -786,6 +1486,21 @@ impl Viewport {
             .set_viewport_scroll(blitz_dom::Point { x: 0.0, y: scroll });
         changed
     }
+}
+
+/// A resolved value that paints something beyond the element's own box.
+fn is_present(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && value != "none"
+}
+
+/// Whether a resolved length list contains any non-zero `px` value.
+fn has_nonzero_length(value: &str) -> bool {
+    value
+        .split_whitespace()
+        .filter_map(|token| token.strip_suffix("px"))
+        .filter_map(|number| number.parse::<f64>().ok())
+        .any(|number| number.abs() > 0.0)
 }
 
 fn document_top(document: &BaseDocument, node: NodeId) -> Option<f64> {

@@ -1,0 +1,141 @@
+glisk scroll baseline
+generated_unix_seconds=1796097178
+source_revision=57ac5d6f7048c4641f1b6a4641cd2fde0bf88f3a
+source_dirty=true
+source_dirty_files=src/main.rs,tests/scroll_baseline.rs
+binary=/private/var/folders/jg/8jm42wy11_v5r99zyc44s2s40000gn/T/opencode/glisk-baseline-target/release/glisk
+binary_profile=release
+binary_bytes=13208928
+binary_sha256=e7e80071de133e43b7bbce5e1e675a1a815977aaa7dda77f0f2753a669d46aa2
+version=glisk 0.0.0
+terminal_mode=direct-pty
+term_program=ghostty
+term=xterm-ghostty
+term_program_version=1.4.0
+probe_replies=kitty-graphics+cell-size
+watch=off
+animation=paused
+wheel_report=esc[<65;2;2M
+wheel_step_css=40
+fixture_decision=$SCROLL_BASELINE_WORKTREE/examples/decision-report.html
+fixture_decision_bytes=13111
+fixture_decision_sha256=3901a4bff24e77e4f1e74cd2201bbc0c8b9552a44c53433d114acf0cfe78a910
+fixture_long=$SCROLL_BASELINE_WORKTREE/dist/long-report.html
+fixture_long_sections=320
+fixture_long_bytes=165017
+fixture_long_sha256=314d1a2f405a0c2f6ddc9d65366efa78096cb0790d274028e5888b075e974a7e
+workload_isolated=samples=24,rounds=3,warmup=1,wheel_down,settle_after_frame
+workload_burst=events=120,interval_ms=8.333
+scenario.decision-wide-1x.grid=160x50 cell=8x16 css=1280x784
+scenario.decision-wide-1x.css_width=1280.0
+scenario.decision-wide-1x.css_height=784.0
+scenario.decision-wide-1x.rounds=3
+scenario.decision-wide-1x.frame_editing=true
+scenario.decision-wide-1x.document_nodes=378
+scenario.decision-wide-1x.latency_ms=n=72 p50=15.8 p95=22.0 min=13.2 max=24.0
+scenario.decision-wide-1x.latency_run_p50_ms=15.7,15.8,15.9
+scenario.decision-wide-1x.latency_run_p95_ms=22.2,22.0,21.2
+scenario.decision-wide-1x.bytes_per_frame=n=72 p50=146100.0 p95=214252.0 min=117717.0 max=221022.0
+scenario.decision-wide-1x.graphics_bytes=n=72 p50=145993.0 p95=214146.0 min=117610.0 max=220916.0
+scenario.decision-wide-1x.chunks_per_frame=n=72 p50=37.0 p95=54.0 min=30.0 max=56.0
+scenario.decision-wide-1x.graphics_to_status_ms=n=72 p50=1.1 p95=1.6 min=0.8 max=2.4
+scenario.decision-wide-1x.status_percent_final=84,84,84
+scenario.decision-wide-1x.final_scroll_y=960.0,960.0,960.0
+scenario.decision-wide-1x.max_scroll_y=1148.0,1148.0,1148.0
+scenario.decision-wide-1x.expected_scroll_y=960.0,960.0,960.0
+scenario.decision-wide-1x.displacement_ok=true
+scenario.decision-wide-1x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/decision-wide-1x.metrics
+scenario.decision-wide-2x.grid=160x50 cell=16x32 css=1280x784
+scenario.decision-wide-2x.css_width=1280.0
+scenario.decision-wide-2x.css_height=784.0
+scenario.decision-wide-2x.rounds=3
+scenario.decision-wide-2x.frame_editing=true
+scenario.decision-wide-2x.document_nodes=378
+scenario.decision-wide-2x.latency_ms=n=72 p50=42.4 p95=54.1 min=36.6 max=58.3
+scenario.decision-wide-2x.latency_run_p50_ms=41.5,42.1,42.4
+scenario.decision-wide-2x.latency_run_p95_ms=52.8,54.1,54.4
+scenario.decision-wide-2x.bytes_per_frame=n=72 p50=362486.0 p95=535164.0 min=292592.0 max=548039.0
+scenario.decision-wide-2x.graphics_bytes=n=72 p50=362379.0 p95=535058.0 min=292485.0 max=547933.0
+scenario.decision-wide-2x.chunks_per_frame=n=72 p50=91.0 p95=134.0 min=73.0 max=137.0
+scenario.decision-wide-2x.graphics_to_status_ms=n=72 p50=2.8 p95=4.5 min=2.0 max=6.5
+scenario.decision-wide-2x.status_percent_final=84,84,84
+scenario.decision-wide-2x.final_scroll_y=960.0,960.0,960.0
+scenario.decision-wide-2x.max_scroll_y=1145.0,1145.0,1145.0
+scenario.decision-wide-2x.expected_scroll_y=960.0,960.0,960.0
+scenario.decision-wide-2x.displacement_ok=true
+scenario.decision-wide-2x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/decision-wide-2x.metrics
+scenario.decision-narrow-2x.grid=53x50 cell=16x32 css=424x784
+scenario.decision-narrow-2x.css_width=424.0
+scenario.decision-narrow-2x.css_height=784.0
+scenario.decision-narrow-2x.rounds=3
+scenario.decision-narrow-2x.frame_editing=true
+scenario.decision-narrow-2x.document_nodes=378
+scenario.decision-narrow-2x.latency_ms=n=72 p50=28.9 p95=31.0 min=24.9 max=84.2
+scenario.decision-narrow-2x.latency_run_p50_ms=28.7,28.8,29.4
+scenario.decision-narrow-2x.latency_run_p95_ms=31.0,30.5,31.9
+scenario.decision-narrow-2x.bytes_per_frame=n=72 p50=285800.0 p95=303696.0 min=235223.0 max=303792.0
+scenario.decision-narrow-2x.graphics_bytes=n=72 p50=285732.0 p95=303628.0 min=235155.0 max=303724.0
+scenario.decision-narrow-2x.chunks_per_frame=n=72 p50=72.0 p95=76.0 min=59.0 max=76.0
+scenario.decision-narrow-2x.graphics_to_status_ms=n=72 p50=2.1 p95=2.8 min=1.6 max=57.9
+scenario.decision-narrow-2x.status_percent_final=50,50,50
+scenario.decision-narrow-2x.final_scroll_y=960.0,960.0,960.0
+scenario.decision-narrow-2x.max_scroll_y=1913.0,1913.0,1913.0
+scenario.decision-narrow-2x.expected_scroll_y=960.0,960.0,960.0
+scenario.decision-narrow-2x.displacement_ok=true
+scenario.decision-narrow-2x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/decision-narrow-2x.metrics
+scenario.long-wide-1x.grid=160x50 cell=8x16 css=1280x784
+scenario.long-wide-1x.css_width=1280.0
+scenario.long-wide-1x.css_height=784.0
+scenario.long-wide-1x.rounds=3
+scenario.long-wide-1x.frame_editing=true
+scenario.long-wide-1x.document_nodes=5156
+scenario.long-wide-1x.latency_ms=n=72 p50=19.0 p95=21.1 min=17.0 max=22.8
+scenario.long-wide-1x.latency_run_p50_ms=19.3,18.4,19.4
+scenario.long-wide-1x.latency_run_p95_ms=21.5,20.7,20.9
+scenario.long-wide-1x.bytes_per_frame=n=72 p50=174590.0 p95=187001.0 min=158586.0 max=187457.0
+scenario.long-wide-1x.graphics_bytes=n=72 p50=174484.0 p95=186895.0 min=158480.0 max=187351.0
+scenario.long-wide-1x.chunks_per_frame=n=72 p50=44.0 p95=47.0 min=40.0 max=47.0
+scenario.long-wide-1x.graphics_to_status_ms=n=72 p50=1.4 p95=1.9 min=1.1 max=3.7
+scenario.long-wide-1x.status_percent_final=1,1,1
+scenario.long-wide-1x.final_scroll_y=960.0,960.0,960.0
+scenario.long-wide-1x.max_scroll_y=70996.0,70996.0,70996.0
+scenario.long-wide-1x.expected_scroll_y=960.0,960.0,960.0
+scenario.long-wide-1x.displacement_ok=true
+scenario.long-wide-1x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/long-wide-1x.metrics
+scenario.long-wide-2x.grid=160x50 cell=16x32 css=1280x784
+scenario.long-wide-2x.css_width=1280.0
+scenario.long-wide-2x.css_height=784.0
+scenario.long-wide-2x.rounds=3
+scenario.long-wide-2x.frame_editing=true
+scenario.long-wide-2x.document_nodes=5156
+scenario.long-wide-2x.latency_ms=n=72 p50=47.2 p95=57.6 min=44.3 max=98.6
+scenario.long-wide-2x.latency_run_p50_ms=49.2,46.9,45.8
+scenario.long-wide-2x.latency_run_p95_ms=87.6,49.9,48.5
+scenario.long-wide-2x.bytes_per_frame=n=72 p50=444185.0 p95=475389.0 min=398786.0 max=476525.0
+scenario.long-wide-2x.graphics_bytes=n=72 p50=444079.0 p95=475283.0 min=398680.0 max=476419.0
+scenario.long-wide-2x.chunks_per_frame=n=72 p50=111.0 p95=119.0 min=100.0 max=119.0
+scenario.long-wide-2x.graphics_to_status_ms=n=72 p50=3.4 p95=5.0 min=2.6 max=39.6
+scenario.long-wide-2x.status_percent_final=1,1,1
+scenario.long-wide-2x.final_scroll_y=960.0,960.0,960.0
+scenario.long-wide-2x.max_scroll_y=70932.0,70932.0,70932.0
+scenario.long-wide-2x.expected_scroll_y=960.0,960.0,960.0
+scenario.long-wide-2x.displacement_ok=true
+scenario.long-wide-2x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/long-wide-2x.metrics
+scenario.burst-long-wide-2x.grid=160x50 cell=16x32 css=1280x784
+scenario.burst-long-wide-2x.css_width=1280.0
+scenario.burst-long-wide-2x.css_height=784.0
+scenario.burst-long-wide-2x.rounds=3
+scenario.burst-long-wide-2x.frame_editing=true
+scenario.burst-long-wide-2x.document_nodes=5156
+scenario.burst-long-wide-2x.events=120
+scenario.burst-long-wide-2x.frames_per_run=23,23,23
+scenario.burst-long-wide-2x.event_to_final_frame_ms=n=3 p50=82.6 p95=86.9 min=75.2 max=86.9
+scenario.burst-long-wide-2x.frame_interval_ms=n=66 p50=46.6 p95=49.0 min=43.3 max=51.0
+scenario.burst-long-wide-2x.bytes_per_frame=n=69 p50=447726.0 p95=459029.0 min=405015.0 max=467775.0
+scenario.burst-long-wide-2x.bytes_per_completed_frame=443848.6
+scenario.burst-long-wide-2x.final_scroll_y=4800.0,4800.0,4800.0
+scenario.burst-long-wide-2x.max_scroll_y=70932.0,70932.0,70932.0
+scenario.burst-long-wide-2x.displacement_ok=true
+scenario.burst-long-wide-2x.app_metrics=$SCROLL_BASELINE_WORKTREE/target/scroll-baseline/burst-long-wide-2x.metrics
+timer_observes=pty-read-of-final-status-bytes
+timer_limits=ends-at-pty-consumption; excludes-kitty-decode,compositor-present,display-scanout,gpu-vsync;1ms-poll-quantization
